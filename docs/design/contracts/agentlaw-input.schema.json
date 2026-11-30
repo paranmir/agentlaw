@@ -671,7 +671,7 @@
         "project_path": {
           "type": "string",
           "minLength": 1,
-          "description": "Absolute project folder path verified in the harness work environment; never infer it from Agentlaw's process cwd."
+          "description": "Absolute project folder path verified in the harness work environment; never infer it from Agentlaw's process cwd. In a linked Git worktree, pass the actual worktree root and keep work targets relative to it."
         },
         "project_hint": {
           "type": "string",
@@ -804,7 +804,7 @@
         "project_path": {
           "type": "string",
           "minLength": 1,
-          "description": "Absolute project folder path verified in the harness work environment; never infer it from Agentlaw's process cwd."
+          "description": "Absolute project folder path verified in the harness work environment; never infer it from Agentlaw's process cwd. In a linked Git worktree, pass the actual worktree root and keep work targets relative to it."
         },
         "resolution_ref": {
           "type": "string",
@@ -886,7 +886,7 @@
         "project_path": {
           "type": "string",
           "minLength": 1,
-          "description": "Absolute project folder path verified in the harness work environment; never infer it from Agentlaw's process cwd."
+          "description": "Absolute project folder path verified in the harness work environment; never infer it from Agentlaw's process cwd. In a linked Git worktree, pass the actual worktree root and keep work targets relative to it."
         },
         "resolution_ref": {
           "type": "string",
@@ -1194,7 +1194,7 @@
         "project_path": {
           "type": "string",
           "minLength": 1,
-          "description": "Absolute project folder path verified in the harness work environment; never infer it from Agentlaw's process cwd."
+          "description": "Absolute project folder path verified in the harness work environment; never infer it from Agentlaw's process cwd. In a linked Git worktree, pass the actual worktree root and keep work targets relative to it."
         },
         "procedure": {
           "$ref": "#/$defs/procedureStart"
@@ -1215,7 +1215,7 @@
         "project_path": {
           "type": "string",
           "minLength": 1,
-          "description": "Absolute project folder path verified in the harness work environment; never infer it from Agentlaw's process cwd."
+          "description": "Absolute project folder path verified in the harness work environment; never infer it from Agentlaw's process cwd. In a linked Git worktree, pass the actual worktree root and keep work targets relative to it."
         },
         "authoring_ref": {
           "type": "string",
@@ -1389,7 +1389,7 @@
         "project_path": {
           "type": "string",
           "minLength": 1,
-          "description": "Absolute project folder path verified in the harness work environment; never infer it from Agentlaw's process cwd."
+          "description": "Absolute project folder path verified in the harness work environment; never infer it from Agentlaw's process cwd. In a linked Git worktree, pass the actual worktree root and keep work targets relative to it."
         },
         "intent": {
           "enum": [

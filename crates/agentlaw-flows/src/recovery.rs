@@ -13,6 +13,17 @@ pub fn recover(ctx: &mut LaneCtx<'_>) -> Result<()> {
         move |phase| original.phase(phase),
     );
     source(ctx.source.recover())?;
+    for creation in crate::control::pending_project_creations(
+        &ctx.control.connection,
+        &ctx.identity.binding_id,
+    )? {
+        crate::apply::complete_project_creation(
+            ctx.source,
+            &mut ctx.control.connection,
+            &ctx.identity.binding_id,
+            &creation,
+        )?;
+    }
     crate::apply::recover_prefix_executions(
         ctx.source,
         &ctx.control.connection,

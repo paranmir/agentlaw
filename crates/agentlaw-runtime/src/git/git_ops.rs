@@ -979,7 +979,7 @@ pub(crate) fn output_cancellable(
     cmd.args(args);
     wait_cancellable(cmd, control)
 }
-fn wait_cancellable(
+pub(super) fn wait_cancellable(
     mut cmd: Command,
     control: &agentlaw_contracts::RequestControl,
 ) -> Result<std::process::Output> {
@@ -1056,12 +1056,10 @@ fn wait_cancellable_tracked(
             continue;
         }
         match receive.recv_timeout(std::time::Duration::from_millis(50)) {
-            Ok((true, bytes)) => output = Some(bytes.map_err(|_| io_error("command output"))?),
-            Ok((false, bytes)) => {
-                error_output = Some(bytes.map_err(|_| io_error("command output"))?)
-            }
+            Ok((true, Ok(bytes))) => output = Some(bytes),
+            Ok((false, Ok(bytes))) => error_output = Some(bytes),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Ok((_, Err(_))) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 if let Some(tree) = tree.take() {
                     tree.terminate();
                 } else {

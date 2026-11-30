@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::store_service::stored_project_for_folder;
 use crate::test_support::{FakeIndex, FakeModel, FakeSemantic};
 use agentlaw_flows::{
     control::ControlReader,
@@ -852,10 +853,7 @@ fn discover_reports_candidates_without_binding_the_folder() {
             .code,
         "query_classification_error"
     );
-    assert!(reader
-        .exact_association(&f.identity.binding_id, other.to_str().unwrap())
-        .unwrap()
-        .is_none());
+    assert!(stored_project_for_folder(&f.identity.local, &f.identity.binding_id, &other).is_none());
 }
 
 #[test]
@@ -1036,11 +1034,7 @@ fn fr_06_5_restore_uses_saved_project_after_the_folder_is_reconnected() {
     .unwrap();
     let reader = ControlReader::open(&f.identity.local).unwrap();
     assert_eq!(
-        reader
-            .exact_association(&f.identity.binding_id, folder_a.to_str().unwrap())
-            .unwrap()
-            .unwrap()
-            .project_id,
+        stored_project_for_folder(&f.identity.local, &f.identity.binding_id, &folder_a).unwrap(),
         b
     );
     let cache = HistoryCacheGuards::new();

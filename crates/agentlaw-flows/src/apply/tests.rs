@@ -924,3 +924,157 @@ fn inspect_terminal_outcome(f: &PrefixLifecycle, binding: &str, operation: &str)
             .unwrap();
     crate::read::pending_inspect(&ctx, &request).unwrap()
 }
+
+// WT-36
+#[test]
+fn fr_03_7_create_retry_with_alias_finishes_published_catalog_operation() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let alias = folder.join(".");
+    let local = dir.path().join("local");
+    let root = dir.path().join("source");
+    let identity = StoreIdentity {
+        root: root.clone(),
+        local: local.clone(),
+        user_id: id(),
+        machine_id: id(),
+        binding_id: id(),
+        history_limit: 8192,
+        response_limit: 65536,
+        config_file: None,
+    };
+    let project = id();
+    let operation = id();
+    let catalog_record = |project: &str| {
+        json!({"project_id":project,"name":"Application",
+        "description":null,"aliases":[],"repository_observations":[],"catalog_revision":id()})
+    };
+
+    {
+        let store = Store::open(&root, local.join("canonical")).unwrap();
+        let writer = crate::control::ControlWriter::open(&local).unwrap();
+        let payload = catalog_record(&project);
+        writer.connection.execute(
+            "INSERT INTO project_creations(binding,path,project,operation,payload) VALUES(?1,?2,?3,?4,?5)",
+            params![identity.binding_id, folder.to_str().unwrap(), project, operation, payload.to_string()],
+        ).unwrap();
+        store
+            .publish_catalog(&operation, &project, payload)
+            .unwrap();
+        let associations: i64 = writer
+            .connection
+            .query_row("SELECT count(*) FROM associations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(associations, 0);
+    }
+
+    let store = Store::open(&root, local.join("canonical")).unwrap();
+    let mut writer = crate::control::ControlWriter::open(&local).unwrap();
+    let path = alias.to_str().unwrap();
+    let control = crate::control::ControlReader::open(&local).unwrap();
+    let prepared = crate::prepare::prepare_connect(
+        &crate::store::ReadCtx {
+            identity: &identity,
+            source: &store.owned_published_reader(),
+            control: &control,
+            semantic: &ProjectCreationPorts,
+            history_semantic: &ProjectCreationPorts,
+            history_cache: &crate::history_cache::HistoryCacheGuards::new(),
+            request: &RequestControl::default(),
+        },
+        serde_json::from_value(
+            json!({"intent":"create","project_path":path,"project_name":"Application"}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    drop(control);
+    let mut lane = LaneCtx {
+        identity: &identity,
+        source: &store,
+        control: &mut writer,
+        request: &RequestControl::default(),
+    };
+    let Applied::Connected { response, .. } = apply(&mut lane, prepared).unwrap() else {
+        panic!("Project creation retry must complete the connection");
+    };
+    let connection = response.project_connection.unwrap();
+    assert_eq!(connection.project_id, project);
+    assert_eq!(connection.project_path, path);
+    let catalog = store.list_catalog().unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0]["project_id"], project);
+    let work: (String, String, i64) = lane
+        .control
+        .connection
+        .query_row(
+            "SELECT project,operation,done FROM project_creations",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(work, (project.clone(), operation, 1));
+    let associations: Vec<String> = lane
+        .control
+        .connection
+        .prepare("SELECT project FROM associations")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(associations, [project]);
+}
+
+use crate::semantic::*;
+
+struct ProjectCreationPorts;
+impl SemanticPort for ProjectCreationPorts {
+    fn embed_prefix(
+        &self,
+        _: &str,
+        _: &RequestControl,
+    ) -> std::result::Result<PrefixEmbedding, SemanticError> {
+        unreachable!("Project creation does not run embeddings")
+    }
+    fn plan_pieces(
+        &self,
+        _: &[&str],
+        _: &RequestControl,
+    ) -> std::result::Result<PiecePlan, SemanticError> {
+        unreachable!()
+    }
+    fn embed_planned(
+        &self,
+        _: &PiecePlan,
+        _: usize,
+        _: &PieceVectorReuse,
+        _: &RequestControl,
+    ) -> std::result::Result<Vec<QueryVector>, SemanticError> {
+        unreachable!()
+    }
+    fn search_available(
+        &self,
+        _: SemanticQuery<'_>,
+        _: &RequestControl,
+    ) -> std::result::Result<SemanticCandidates, SemanticError> {
+        unreachable!()
+    }
+}
+impl HistorySemanticPort for ProjectCreationPorts {
+    fn offer(&self, _: HistoryIngestHint) -> OfferResult {
+        unreachable!()
+    }
+    fn search_available(
+        &self,
+        _: &str,
+        _: &str,
+        _: &QueryVector,
+        _: &[String],
+        _: usize,
+        _: &RequestControl,
+    ) -> std::result::Result<SemanticCandidates, SemanticError> {
+        unreachable!()
+    }
+}

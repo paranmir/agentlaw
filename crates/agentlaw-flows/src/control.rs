@@ -1,10 +1,11 @@
 pub use agentlaw_contracts::RequestControl;
 
+use crate::context::PROJECT_ASSOCIATION_NEXT_ACTION;
 use crate::store::*;
 use crate::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 /// A lane-owned, writable control connection.
 pub struct ControlWriter {
@@ -280,6 +281,12 @@ impl ControlReader {
     ) -> Result<Option<ProjectConnection>> {
         exact_association(&self.connection, binding, path)
     }
+    pub(crate) fn project_path_spellings(&self, binding: &str) -> Result<Vec<String>> {
+        project_path_spellings(&self.connection, binding)
+    }
+    pub(crate) fn project_associations(&self, binding: &str) -> Result<Vec<(String, String)>> {
+        project_associations(&self.connection, binding)
+    }
     pub fn active_projection(
         &self,
     ) -> Result<Option<(String, String, std::path::PathBuf, std::path::PathBuf)>> {
@@ -440,6 +447,193 @@ fn exact_association(
         project_path: path.into(),
     }))
 }
+
+fn project_path_spellings(connection: &Connection, binding: &str) -> Result<Vec<String>> {
+    let mut statement = sql(connection.prepare(
+        "SELECT path FROM associations WHERE binding=?1
+         UNION SELECT path FROM project_creations WHERE binding=?1 AND done=0",
+    ))?;
+    let rows = sql(statement.query_map([binding], |row| row.get(0)))?;
+    sql(rows.collect())
+}
+
+/// Path spellings verified before entering the mutation lane. The lane reads the
+/// current rows for these paths and for the key used by new associations.
+pub(crate) struct AssociationPaths {
+    pub(crate) requested: String,
+    pub(crate) key: String,
+    aliases: BTreeSet<String>,
+}
+
+impl AssociationPaths {
+    pub(crate) fn exact(path: &str) -> Self {
+        Self {
+            requested: path.to_owned(),
+            key: path.to_owned(),
+            aliases: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn add_alias(&mut self, path: &str) {
+        self.aliases.insert(path.to_owned());
+    }
+
+    pub(crate) fn matches(&self, path: &str) -> bool {
+        path == self.key || self.aliases.contains(path)
+    }
+
+    pub(crate) fn associations(
+        &self,
+        connection: &Connection,
+        binding: &str,
+    ) -> Result<Vec<(String, String)>> {
+        Ok(project_associations(connection, binding)?
+            .into_iter()
+            .filter(|(path, _)| self.matches(path))
+            .collect())
+    }
+
+    pub(crate) fn project_from_rows(
+        &self,
+        associations: &[(String, String)],
+    ) -> Result<Option<String>> {
+        let mut rows = associations.iter().filter(|(path, _)| self.matches(path));
+        let Some((_, project)) = rows.next() else {
+            return Ok(None);
+        };
+        if rows.any(|(_, id)| id != project) {
+            return Err(DomainError::new(
+                "project_association_conflict",
+                format!("Different projects are connected to {}.", self.key),
+            )
+            .with_next_action(PROJECT_ASSOCIATION_NEXT_ACTION));
+        }
+        Ok(Some(project.clone()))
+    }
+
+    pub(crate) fn pending_creation(
+        &self,
+        connection: &Connection,
+        binding: &str,
+    ) -> Result<Option<ProjectCreation>> {
+        let mut pending = pending_project_creations(connection, binding)?
+            .into_iter()
+            .filter(|creation| self.matches(&creation.path));
+        let creation = pending.next();
+        if pending.next().is_some() {
+            return Err(DomainError::new(
+                "recovery_required",
+                format!("Several retained project creations need recovery for {}.", self.requested),
+            ).with_next_action("Recover the memory store so each retained project creation can finish, then repeat the original request."));
+        }
+        Ok(creation)
+    }
+}
+
+pub(crate) struct ProjectLookup {
+    pub(crate) direct: AssociationPaths,
+    pub(crate) main: Option<AssociationPaths>,
+    pub(crate) observed_spellings: Option<BTreeSet<String>>,
+}
+
+pub const PROJECT_ASSOCIATIONS_CHANGED: &str = "project_associations_changed";
+pub const PROJECT_ASSOCIATIONS_CHANGED_NEXT_ACTION: &str =
+    "Repeat the original project connection request.";
+
+impl ProjectLookup {
+    pub(crate) fn exact(path: &str) -> Self {
+        Self {
+            direct: AssociationPaths::exact(path),
+            main: None,
+            observed_spellings: None,
+        }
+    }
+
+    pub(crate) fn is_exact(&self) -> bool {
+        self.observed_spellings.is_none() && self.direct.requested == self.direct.key
+    }
+
+    pub(crate) fn recheck_spellings(&self, connection: &Connection, binding: &str) -> Result<()> {
+        let Some(observed) = &self.observed_spellings else {
+            return Ok(());
+        };
+        // A new spelling may refer to the same directory under another OS name.
+        // Reobserve outside the lane before using it to bind or create a project.
+        for path in project_path_spellings(connection, binding)? {
+            if !observed.contains(&path)
+                && !self.direct.matches(&path)
+                && !self.main.as_ref().is_some_and(|main| main.matches(&path))
+            {
+                let mut error = DomainError::new(
+                    PROJECT_ASSOCIATIONS_CHANGED,
+                    "Project association paths changed during preparation. Repeat the connect request.",
+                ).with_next_action(PROJECT_ASSOCIATIONS_CHANGED_NEXT_ACTION);
+                error.retryable = true;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn project(&self, connection: &Connection, binding: &str) -> Result<Option<String>> {
+        self.project_from_rows(&project_associations(connection, binding)?)
+    }
+
+    pub(crate) fn project_from_rows(&self, rows: &[(String, String)]) -> Result<Option<String>> {
+        match self.direct.project_from_rows(rows)? {
+            Some(project) => Ok(Some(project)),
+            None => self.inherited_project_from_rows(rows),
+        }
+    }
+
+    pub(crate) fn inherited_project(
+        &self,
+        connection: &Connection,
+        binding: &str,
+    ) -> Result<Option<String>> {
+        self.inherited_project_from_rows(&project_associations(connection, binding)?)
+    }
+
+    fn inherited_project_from_rows(&self, rows: &[(String, String)]) -> Result<Option<String>> {
+        match &self.main {
+            Some(paths) => paths.project_from_rows(rows),
+            None => Ok(None),
+        }
+    }
+}
+
+fn project_associations(connection: &Connection, binding: &str) -> Result<Vec<(String, String)>> {
+    let mut statement =
+        sql(connection.prepare("SELECT path,project FROM associations WHERE binding=?1"))?;
+    let rows = sql(statement.query_map([binding], |row| Ok((row.get(0)?, row.get(1)?))))?;
+    sql(rows.collect())
+}
+
+pub(crate) struct ProjectCreation {
+    pub(crate) path: String,
+    pub(crate) project: String,
+    pub(crate) operation: String,
+    pub(crate) payload: String,
+}
+
+pub(crate) fn pending_project_creations(
+    connection: &Connection,
+    binding: &str,
+) -> Result<Vec<ProjectCreation>> {
+    let mut statement = sql(connection.prepare(
+        "SELECT path,project,operation,payload FROM project_creations WHERE binding=?1 AND done=0",
+    ))?;
+    let rows = sql(statement.query_map([binding], |row| {
+        Ok(ProjectCreation {
+            path: row.get(0)?,
+            project: row.get(1)?,
+            operation: row.get(2)?,
+            payload: row.get(3)?,
+        })
+    }))?;
+    sql(rows.collect())
+}
+
 pub(crate) fn load_pending(
     connection: &Connection,
     binding: &str,

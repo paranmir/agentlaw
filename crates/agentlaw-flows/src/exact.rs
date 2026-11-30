@@ -1,6 +1,7 @@
 //! Rebuildable, disk-backed exact membership index. No current body inventory is
 //! retained in Rust; source publication pages update only changed identities.
 use crate::read::{recall_capacity, recall_source_error};
+use crate::recall::target_path_matches;
 use crate::Result as FlowResult;
 use crate::*;
 use agentlaw_storage::{published::SourcePosition, CurrentUnit, UnitState};
@@ -570,16 +571,16 @@ impl ExactSnapshot {
             Reading::Required => "required",
             Reading::Related => "related",
         };
-        let mut result = BTreeSet::new();
-        for (id, reading) in self.pinned.exact.work_targets(project, requested)? {
-            if !self.removed.contains(&id) {
-                result.insert((id, encode(&reading).to_owned()));
-            }
-        }
         let requests = requested
             .iter()
             .map(|target| Ok((relative_path(&target.path)?, &target.kind)))
             .collect::<Result<Vec<_>>>()?;
+        let mut result = BTreeSet::new();
+        for (id, reading) in self.pinned.exact.work_targets(project, &requests)? {
+            if !self.removed.contains(&id) {
+                result.insert((id, encode(&reading).to_owned()));
+            }
+        }
         for unit in &self.units {
             for head in unit.heads() {
                 for target in head.metadata["work_targets"]
@@ -595,10 +596,9 @@ impl ExactSnapshot {
                         continue;
                     }
                     let path = relative_path(&target.path)?;
-                    if requests
-                        .iter()
-                        .any(|(requested, kind)| target_path_matches(requested, kind, &path))
-                    {
+                    if requests.iter().any(|(requested, kind)| {
+                        target_path_matches(requested, kind, &path, &target.kind)
+                    }) {
                         result.insert((unit.entity_id.clone(), encode(&target.reading).to_owned()));
                     }
                 }
@@ -1582,30 +1582,43 @@ impl ExactIndex {
         }
         Ok(result.into_iter().collect())
     }
-    pub fn work_targets(
+    fn work_targets(
         &self,
         project: &str,
-        requested: &[WorkTarget],
+        requested: &[(String, &TargetKind)],
     ) -> Result<Vec<(String, Reading)>> {
         let mut result = BTreeSet::new();
-        for target in requested {
-            let path = relative_path(&target.path)?;
-            let mut st=db(self.connection.prepare("SELECT DISTINCT source,reading,path FROM exact_targets WHERE project=?1 AND (path=?2 COLLATE BINARY OR (?3=1 AND substr(path,1,length(?2)+1)=?2 || '/' COLLATE BINARY)) ORDER BY source"))?;
-            let rows = db(st.query_map(
-                params![project, path, target.kind == TargetKind::Directory],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
+        let mut statement = db(self.connection.prepare(
+            "SELECT source,reading FROM exact_targets
+             WHERE project=?1 AND path=?2 COLLATE BINARY
+             UNION
+             SELECT source,reading FROM exact_targets
+             WHERE project=?1 AND kind='directory' AND path COLLATE BINARY IN (SELECT value FROM json_each(?3))
+             UNION
+             SELECT source,reading FROM exact_targets
+             WHERE project=?1 AND ?4 AND path>=?5 COLLATE BINARY AND path<?6 COLLATE BINARY",
+        ))?;
+        for (path, kind) in requested {
+            let ancestors: Vec<_> = path
+                .match_indices('/')
+                .map(|(offset, _)| &path[..offset])
+                .collect();
+            // Under BINARY collation, '/' immediately precedes '0'.
+            let lower = format!("{path}/");
+            let upper = format!("{path}0");
+            let rows = db(statement.query_map(
+                params![
+                    project,
+                    path,
+                    serde_json::json!(ancestors).to_string(),
+                    **kind == TargetKind::Directory,
+                    lower,
+                    upper,
+                ],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             ))?;
             for row in rows {
-                let (id, reading, stored) = db(row)?;
-                if target_path_matches(&path, &target.kind, &stored) {
-                    result.insert((id, reading));
-                }
+                result.insert(db(row)?);
             }
         }
         result
@@ -1669,15 +1682,6 @@ impl ExactIndex {
         }
         Ok(result.into_iter().collect())
     }
-}
-// Paths are case-sensitive and directory matches end at a component boundary;
-// the SQL prefix condition above implements the same predicate.
-fn target_path_matches(requested: &str, kind: &TargetKind, stored: &str) -> bool {
-    stored == requested
-        || (*kind == TargetKind::Directory
-            && stored
-                .strip_prefix(requested)
-                .is_some_and(|tail| tail.starts_with('/')))
 }
 pub fn allowed_scopes(context: &RequestContext) -> Vec<String> {
     let mut scopes = vec!["user".into(), format!("machine:{}", context.machine_id)];

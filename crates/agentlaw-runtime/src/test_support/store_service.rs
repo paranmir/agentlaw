@@ -12,6 +12,35 @@ use std::{path::Path, sync::Arc};
 pub fn id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
+
+pub(crate) fn stored_project_for_folder(
+    local: &Path,
+    binding: &str,
+    folder: &Path,
+) -> Option<String> {
+    let folder = std::fs::canonicalize(folder).unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        local.join("control.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut statement = db
+        .prepare("SELECT path, project FROM associations WHERE binding = ?1")
+        .unwrap();
+    let rows = statement
+        .query_map([binding], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap();
+    for row in rows {
+        let (path, project) = row.unwrap();
+        if std::fs::canonicalize(path).is_ok_and(|path| path == folder) {
+            return Some(project);
+        }
+    }
+    None
+}
+
 pub(crate) struct TestGitHandle {
     pub handle: crate::git::handle::GitStoreHandle,
     _lane: crate::store::lane::MutationLane,

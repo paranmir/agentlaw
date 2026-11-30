@@ -17,12 +17,12 @@ use crate::{
 };
 use agentlaw_flows::{
     apply::Applied,
-    control::{ControlReader, ControlWriter},
+    control::{ControlReader, ControlWriter, PROJECT_ASSOCIATIONS_CHANGED},
     exact::{DeltaBudget, ExactIndexWriter, ProjectionGenerations},
     history_cache::HistoryCacheGuards,
     prepare::Prepared,
     semantic::{SemanticCoverage, SemanticError},
-    store::{ReadCtx, StoreIdentity, PUBLICATION_RECOVERY_NEXT_ACTION},
+    store::{ProjectReadPorts, ReadCtx, StoreIdentity, PUBLICATION_RECOVERY_NEXT_ACTION},
     DomainError, RecallRequest, RequestControl, Result,
 };
 use agentlaw_storage::{
@@ -440,9 +440,9 @@ impl StoreService {
                 .with_read_ctx(identity, control, |ctx| {
                     self.reads.run_prepare(ctx, request)
                 })?,
-            CommandRequest::Connect(request) => self.with_read_ctx(identity, control, |ctx| {
-                self.reads.run_prepare_connect(ctx, request)
-            })?,
+            CommandRequest::Connect(request) => {
+                return self.connect_identity(request, control, identity)
+            }
             CommandRequest::Sync(request) => {
                 return crate::git::sync::call_with_handle(
                     &self.git_handle(),
@@ -455,6 +455,26 @@ impl StoreService {
             }
         };
         self.apply_identity(prepared, control, identity)
+    }
+
+    fn connect_identity(
+        &self,
+        request: agentlaw_flows::ConnectRequest,
+        control: &RequestControl,
+        identity: &StoreIdentity,
+    ) -> Result<Value> {
+        let mut retries = 2;
+        loop {
+            let prepared = self.with_read_ctx(identity, control, |ctx| {
+                self.reads.run_prepare_connect(ctx, request.clone())
+            })?;
+            match self.apply_identity(prepared, control, identity) {
+                Err(error) if error.code == PROJECT_ASSOCIATIONS_CHANGED && retries > 0 => {
+                    retries -= 1;
+                }
+                result => return result,
+            }
+        }
     }
     pub fn open(
         identity: StoreIdentity,
@@ -755,10 +775,14 @@ impl StoreService {
         read: impl FnOnce(&ReadCtx<'_>) -> Result<T>,
     ) -> Result<T> {
         let reader = ControlReader::open(&self.identity.local)?;
+        let ports = ProjectReadPorts {
+            reader: &reader,
+            worktrees: &crate::git::worktree::GitWorktrees,
+        };
         read(&ReadCtx {
             identity,
             source: &self.source,
-            control: &reader,
+            control: &ports,
             semantic: self.semantic.as_ref(),
             history_semantic: self.semantic.as_ref(),
             history_cache: &self.history_cache,

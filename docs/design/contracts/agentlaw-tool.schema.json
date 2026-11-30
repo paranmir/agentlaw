@@ -245,7 +245,7 @@
       "properties": {
         "project_path": {
           "type": "string",
-          "description": "Verified absolute root of the project being worked on, not Agentlaw's process cwd. Required for connect_project_memory; supported for recall and new/continued remember_this work."
+          "description": "Verified absolute root of the project being worked on, not Agentlaw's process cwd. In a linked Git worktree, pass the actual worktree root and keep work targets relative to it. Required for connect_project_memory; supported for recall and new/continued remember_this work."
         },
         "project_hint": {
           "type": "string",
@@ -339,7 +339,7 @@
       "properties": {
         "project_path": {
           "type": "string",
-          "description": "Verified absolute root of the project being worked on, not Agentlaw's process cwd. Required for connect_project_memory; supported for recall and new/continued remember_this work."
+          "description": "Verified absolute root of the project being worked on, not Agentlaw's process cwd. In a linked Git worktree, pass the actual worktree root and keep work targets relative to it. Required for connect_project_memory; supported for recall and new/continued remember_this work."
         },
         "resolution_ref": {
           "type": "string",
@@ -680,7 +680,7 @@
       "properties": {
         "project_path": {
           "type": "string",
-          "description": "Verified absolute root of the project being worked on, not Agentlaw's process cwd. Required for connect_project_memory; supported for recall and new/continued remember_this work."
+          "description": "Verified absolute root of the project being worked on, not Agentlaw's process cwd. In a linked Git worktree, pass the actual worktree root and keep work targets relative to it. Required for connect_project_memory; supported for recall and new/continued remember_this work."
         },
         "intent": {
           "type": "string",

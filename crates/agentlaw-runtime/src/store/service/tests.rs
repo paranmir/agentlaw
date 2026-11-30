@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     store::lane::SyncOperationRow,
-    test_support::store_service::{deps, fixture, id},
+    test_support::store_service::{deps, fixture, id, stored_project_for_folder},
 };
 use std::{sync::mpsc, thread, time::Instant};
 
@@ -179,13 +179,8 @@ fn command_connect_create_returns_association_and_restore() {
         .unwrap();
     let id = result["project_connection"]["project_id"].as_str().unwrap();
     assert!(result["recall_result"].is_object());
-    let reader = ControlReader::open(&local).unwrap();
     assert_eq!(
-        reader
-            .exact_association(&binding, &path)
-            .unwrap()
-            .unwrap()
-            .project_id,
+        stored_project_for_folder(&local, &binding, std::path::Path::new(&path)).unwrap(),
         id
     );
 }
@@ -925,13 +920,9 @@ fn failing_configured_model_keeps_store_operations_available_and_cancellation_un
     let path = dir.path().join("project");
     std::fs::create_dir(&path).unwrap();
     let connected = service.command(CommandRequest::Connect(serde_json::from_value(json!({"project_path":path,"intent":"create","project_name":"Failing model project","restore_context":true,"recall_for":"Restore project context"})).unwrap()), &RequestControl::default()).unwrap();
-    let reader = ControlReader::open(&service.identity.local).unwrap();
     assert_eq!(
-        reader
-            .exact_association(&service.identity.binding_id, path.to_str().unwrap())
-            .unwrap()
-            .unwrap()
-            .project_id,
+        stored_project_for_folder(&service.identity.local, &service.identity.binding_id, &path)
+            .unwrap(),
         connected["project_connection"]["project_id"]
             .as_str()
             .unwrap()
@@ -1013,15 +1004,10 @@ fn fr_06_5_restore_after_model_crash_keeps_incomplete_guidance_with_mandatory_co
         .find(|m| m["memory_id"] == memory_id)
         .unwrap();
     assert_eq!(rule["what_to_remember"], body);
-    let reader = ControlReader::open(&service.identity.local).unwrap();
-    let association = reader
-        .exact_association(&service.identity.binding_id, path.to_str().unwrap())
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        result["project_connection"]["project_id"],
-        association.project_id
-    );
+    let project_id =
+        stored_project_for_folder(&service.identity.local, &service.identity.binding_id, &path)
+            .unwrap();
+    assert_eq!(result["project_connection"]["project_id"], project_id);
     assert!(
         !result["diagnostics"].as_array().is_some_and(|items| items
             .iter()

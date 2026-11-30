@@ -255,15 +255,177 @@ pub struct StoreIdentity {
     pub response_limit: usize,
     pub config_file: Option<PathBuf>,
 }
+/// Supplies the storage reader and optional local Git adapter for a read context.
+pub trait ReadContextPorts {
+    fn reader(&self) -> &crate::control::ControlReader;
+
+    fn project_worktrees(&self) -> Option<&dyn crate::context::ProjectWorktrees> {
+        None
+    }
+}
+
+impl ReadContextPorts for crate::control::ControlReader {
+    fn reader(&self) -> &Self {
+        self
+    }
+}
+
+pub struct ProjectReadPorts<'a> {
+    pub reader: &'a crate::control::ControlReader,
+    pub worktrees: &'a dyn crate::context::ProjectWorktrees,
+}
+
+impl ReadContextPorts for ProjectReadPorts<'_> {
+    fn reader(&self) -> &crate::control::ControlReader {
+        self.reader
+    }
+
+    fn project_worktrees(&self) -> Option<&dyn crate::context::ProjectWorktrees> {
+        Some(self.worktrees)
+    }
+}
+
 pub struct ReadCtx<'a> {
     pub identity: &'a StoreIdentity,
     pub source: &'a agentlaw_storage::published::OwnedPublishedReader,
-    pub control: &'a crate::control::ControlReader,
+    pub control: &'a dyn ReadContextPorts,
     pub semantic: &'a dyn crate::semantic::SemanticPort,
     pub history_semantic: &'a dyn crate::semantic::HistorySemanticPort,
     pub history_cache: &'a crate::history_cache::HistoryCacheGuards,
     pub request: &'a RequestControl,
 }
+
+impl ReadCtx<'_> {
+    pub(crate) fn project_lookup(&self, path: &str) -> Result<crate::control::ProjectLookup> {
+        use crate::context::{
+            absolute_project_path, project_location_unavailable, DirectoryError, ProjectDirectory,
+        };
+        use crate::control::ProjectLookup;
+
+        self.request.check()?;
+        absolute_project_path(path)?;
+        let reader = self.control.reader();
+        let binding = &self.identity.binding_id;
+        let mut lookup = ProjectLookup::exact(path);
+        let folder = std::path::Path::new(path);
+        let directory = match ProjectDirectory::inspect(folder) {
+            Ok(Some(directory)) => directory,
+            Ok(None) => return Ok(lookup),
+            Err(DirectoryError::Access(error))
+                if error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                if reader.exact_association(binding, path)?.is_some() {
+                    self.request.check()?;
+                    return Ok(lookup);
+                }
+                if let Some(key) = ProjectDirectory::canonicalize(folder)
+                    .ok()
+                    .and_then(|directory| directory.key().ok())
+                    .filter(|key| key != path)
+                {
+                    if reader.exact_association(binding, &key)?.is_some() {
+                        lookup.direct.key = key;
+                        self.request.check()?;
+                        return Ok(lookup);
+                    }
+                }
+                self.request.check()?;
+                return Err(project_location_unavailable(folder, error));
+            }
+            Err(error) => return Err(error.into_domain(folder)),
+        };
+        let spellings = reader.project_path_spellings(binding)?;
+        lookup.direct = observe_association_paths(path, &directory, &spellings, self.request)?;
+        let has_direct = reader
+            .project_associations(binding)?
+            .iter()
+            .any(|(path, _)| lookup.direct.matches(path));
+        if !has_direct {
+            if let Some(worktrees) = self.control.project_worktrees() {
+                if let Some(main) = worktrees.main_worktree(directory.path(), self.request)? {
+                    let main_path = main.to_str().ok_or_else(|| {
+                        project_location_unavailable(
+                            &main,
+                            "the registered path has no Unicode representation",
+                        )
+                    })?;
+                    let main_directory = ProjectDirectory::open(&main)
+                        .map_err(|error| project_location_unavailable(&main, error.message))?
+                        .ok_or_else(|| {
+                            project_location_unavailable(
+                                &main,
+                                "the main worktree directory is missing",
+                            )
+                        })?;
+                    lookup.main = Some(observe_association_paths(
+                        main_path,
+                        &main_directory,
+                        &spellings,
+                        self.request,
+                    )?);
+                }
+            }
+        }
+        lookup.observed_spellings = Some(spellings.into_iter().collect());
+        self.request.check()?;
+        Ok(lookup)
+    }
+
+    pub(crate) fn project_connection(&self, path: &str) -> Result<Option<ProjectConnection>> {
+        let lookup = self.project_lookup(path)?;
+        self.connection_for_lookup(&lookup)
+    }
+
+    pub(crate) fn connection_for_lookup(
+        &self,
+        lookup: &crate::control::ProjectLookup,
+    ) -> Result<Option<ProjectConnection>> {
+        let rows = self
+            .control
+            .reader()
+            .project_associations(&self.identity.binding_id)?;
+        Ok(lookup
+            .project_from_rows(&rows)?
+            .map(|project_id| ProjectConnection {
+                project_id,
+                project_path: lookup.direct.requested.clone(),
+            }))
+    }
+}
+
+fn observe_association_paths(
+    path: &str,
+    directory: &crate::context::ProjectDirectory,
+    spellings: &[String],
+    request: &RequestControl,
+) -> Result<crate::control::AssociationPaths> {
+    use crate::{context::ProjectDirectory, control::AssociationPaths};
+    use std::path::Path;
+
+    let mut paths = AssociationPaths::exact(path);
+    paths.key = directory.key()?;
+    if paths.key != path {
+        paths.add_alias(path);
+    }
+    for spelling in spellings {
+        request.check()?;
+        if paths.matches(spelling) {
+            continue;
+        }
+        let candidate = Path::new(spelling);
+        #[cfg(windows)]
+        if !crate::context::same_windows_root(Path::new(path), candidate) {
+            continue;
+        }
+        if ProjectDirectory::open(candidate)
+            .is_ok_and(|other| other.is_some_and(|other| directory.same_directory(&other)))
+        {
+            paths.add_alias(spelling);
+        }
+    }
+    Ok(paths)
+}
+
 pub struct LaneCtx<'a> {
     pub identity: &'a StoreIdentity,
     pub source: &'a Store,
