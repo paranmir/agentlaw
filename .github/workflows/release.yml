@@ -52,8 +52,6 @@ jobs:
           rustup target add ${{ matrix.target }}
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if ($IsWindows) { 'RUSTFLAGS=-C target-feature=+crt-static' >> $env:GITHUB_ENV }
-          $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
-          if (-not $version) { throw 'Missing workspace version' }
       - name: Format and test
         run: |
           cargo fmt --all -- --check

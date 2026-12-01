@@ -87,7 +87,7 @@ def archive_name(target):
 
 
 def manifest(target, directory):
-    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
     require(os.environ["GITHUB_EVENT_NAME"] == "pull_request", "Candidate must come from a PR")
     pr = event["pull_request"]
     archive = Path(directory) / archive_name(target)
@@ -103,14 +103,16 @@ def manifest(target, directory):
         "base_sha": pr["base"]["sha"],
         "tested_commit": git("rev-parse", "HEAD"),
         "tree": git("rev-parse", "HEAD^{tree}"),
-        "version": version_of(Path("Cargo.toml").read_text()),
+        "version": version_of(Path("Cargo.toml").read_text(encoding="utf-8")),
         "target": target,
         "archive": archive.name,
         "bytes": len(contents),
         "sha256": digest(contents),
     }
     require(value["tested_commit"] == os.environ["GITHUB_SHA"], "Checkout is not the event's tested merge")
-    (Path(directory) / "candidate.json").write_text(json.dumps(value, sort_keys=True) + "\n")
+    (Path(directory) / "candidate.json").write_text(
+        json.dumps(value, sort_keys=True) + "\n", encoding="utf-8",
+    )
 
 
 def validate_pr(pr, repository, commit):
@@ -316,10 +318,12 @@ def publish():
             files[name] = destination / name
             files[name].write_bytes(command("git", "show", f"{commit}:{name}"))
         files["release-provenance.json"] = destination / "release-provenance.json"
-        files["release-provenance.json"].write_text(json.dumps(proof, sort_keys=True, indent=2) + "\n")
+        files["release-provenance.json"].write_text(
+            json.dumps(proof, sort_keys=True, indent=2) + "\n", encoding="utf-8",
+        )
         checksums = "".join(f"{digest(files[name].read_bytes())}  {name}\n" for name in sorted(files))
         files["SHA256SUMS"] = destination / "SHA256SUMS"
-        files["SHA256SUMS"].write_text(checksums)
+        files["SHA256SUMS"].write_text(checksums, encoding="utf-8")
         notes = destination / "release-notes.md"
         notes.write_bytes(command("git", "show", f"{commit}:docs/release-notes.md"))
         print(json.dumps(proof, sort_keys=True))
