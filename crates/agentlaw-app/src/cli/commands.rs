@@ -85,6 +85,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: StoreCommand,
     },
+    /// List or manage projects in the selected store.
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
     /// List or search learned procedures.
     LearnedProcedure {
         #[command(subcommand)]
@@ -378,6 +383,63 @@ pub(crate) struct StoreCreateArgs {
 pub(crate) struct StoreConnectArgs {
     #[arg(long, value_name = "PATH")]
     pub path: PathBuf,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ProjectCommand {
+    /// Show projects, direct connections, and current memory counts.
+    List,
+    /// Change the selected name or description of an active project.
+    Update(ProjectUpdateArgs),
+    /// Preview archival or archive the project with --confirm.
+    Archive(ProjectArchiveArgs),
+    /// Preview a merge or redirect the source to the target with --confirm.
+    Merge(ProjectMergeArgs),
+}
+
+fn project_id(value: &str) -> Result<String, String> {
+    agentlaw_flows::validate_id(value).map_err(|error| error.message)?;
+    Ok(value.to_owned())
+}
+
+fn project_name(value: &str) -> Result<String, String> {
+    if value.trim().is_empty() {
+        Err("The project name must not be blank.".into())
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ProjectUpdateArgs {
+    #[arg(value_parser = project_id)]
+    pub id: String,
+    /// Replace the project name.
+    #[arg(long, value_parser = project_name, required_unless_present = "description")]
+    pub name: Option<String>,
+    /// Replace the description. An empty value clears it.
+    #[arg(long)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ProjectArchiveArgs {
+    #[arg(value_parser = project_id)]
+    pub id: String,
+    /// Confirm archival at execution time.
+    #[arg(long)]
+    pub confirm: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ProjectMergeArgs {
+    #[arg(value_parser = project_id)]
+    pub source: String,
+    #[arg(value_parser = project_id)]
+    pub target: String,
+    /// Confirm the merge at execution time.
+    #[arg(long)]
+    pub confirm: bool,
 }
 
 #[derive(Debug, Subcommand)]

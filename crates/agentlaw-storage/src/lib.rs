@@ -4,6 +4,144 @@
 pub mod acquire;
 mod binding;
 pub use binding::{binding_identity, BindingKey};
+pub mod catalog {
+    //! Project catalog state and redirect graph validation.
+    use super::{validate_id, Error, Mutation, Result, Store, Value};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum State<'a> {
+        Active,
+        Archived,
+        Redirect(&'a str),
+    }
+
+    impl State<'_> {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::Active => "active",
+                Self::Archived => "archived",
+                Self::Redirect(_) => "redirect",
+            }
+        }
+    }
+
+    pub fn state(record: &Value) -> Result<State<'_>> {
+        let target = record.get("redirect_to");
+        match (record.get("state").and_then(Value::as_str), target) {
+            (None, None) if record.get("state").is_none() => Ok(State::Active),
+            (Some("active"), None) => Ok(State::Active),
+            (Some("archived"), None) => Ok(State::Archived),
+            (Some("redirect"), Some(target)) => {
+                let target = target
+                    .as_str()
+                    .ok_or_else(|| Error::Corrupt("project redirect target".into()))?;
+                validate_id(target)?;
+                Ok(State::Redirect(target))
+            }
+            _ => Err(Error::Corrupt("invalid project catalog state".into())),
+        }
+    }
+
+    pub struct Catalog {
+        records: BTreeMap<String, Value>,
+        terminals: BTreeMap<String, String>,
+    }
+
+    impl Catalog {
+        pub fn new(records: Vec<Value>) -> Result<Self> {
+            let mut by_id = BTreeMap::new();
+            for record in records {
+                let id = record["project_id"]
+                    .as_str()
+                    .ok_or_else(|| Error::Corrupt("catalog identity".into()))?;
+                validate_id(id)?;
+                state(&record)?;
+                if by_id.insert(id.to_owned(), record).is_some() {
+                    return Err(Error::Corrupt("duplicate catalog identity".into()));
+                }
+            }
+            let mut terminals = BTreeMap::<String, String>::new();
+            for start in by_id.keys() {
+                let mut visited = BTreeSet::new();
+                let mut cursor = start.as_str();
+                let terminal = loop {
+                    if let Some(terminal) = terminals.get(cursor) {
+                        break terminal.clone();
+                    }
+                    if !visited.insert(cursor) {
+                        return Err(Error::Corrupt("project redirect cycle".into()));
+                    }
+                    let record = by_id
+                        .get(cursor)
+                        .ok_or_else(|| Error::Corrupt("missing project redirect target".into()))?;
+                    match state(record)? {
+                        State::Redirect(target) => cursor = target,
+                        _ => break cursor.to_owned(),
+                    }
+                };
+                for id in visited {
+                    terminals.insert(id.to_owned(), terminal.clone());
+                }
+            }
+            Ok(Self {
+                records: by_id,
+                terminals,
+            })
+        }
+
+        pub fn records(&self) -> &BTreeMap<String, Value> {
+            &self.records
+        }
+
+        pub fn terminal(&self, id: &str) -> Option<&str> {
+            self.terminals.get(id).map(String::as_str)
+        }
+
+        pub fn active_terminal<'a>(&'a self, id: &str) -> Option<&'a str> {
+            let terminal = self.terminal(id)?;
+            (state(&self.records[terminal]).ok()? == State::Active).then_some(terminal)
+        }
+
+        pub fn members<'a>(&'a self, terminal: &'a str) -> impl Iterator<Item = &'a str> {
+            self.terminals
+                .iter()
+                .filter(move |(_, resolved)| resolved.as_str() == terminal)
+                .map(|(id, _)| id.as_str())
+        }
+    }
+
+    impl Store {
+        pub(super) fn validate_mutation_projects_locked(
+            &self,
+            mutations: &[Mutation],
+        ) -> Result<()> {
+            let projects: BTreeSet<_> = mutations
+                .iter()
+                .flat_map(|mutation| mutation.unit.heads())
+                .flat_map(|head| {
+                    [
+                        head.metadata["applicability"]["project_id"].as_str(),
+                        head.metadata["origin"]["project_id"].as_str(),
+                    ]
+                })
+                .flatten()
+                .collect();
+            for project in projects {
+                match self.read_catalog_locked(project) {
+                    Ok(record) if state(&record)? != State::Active => {
+                        return Err(Error::ProjectScopeChanged)
+                    }
+                    Ok(_) => {}
+                    // Legacy project metadata can exist without a portable record.
+                    Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(())
+        }
+    }
+}
 pub mod codec;
 mod current;
 mod delta_stream;
@@ -39,6 +177,8 @@ use std::{
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("prepared project scope changed")]
+    ProjectScopeChanged,
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("cannot read canonical source {path}: {source}")]
@@ -113,6 +253,13 @@ impl Error {
         }
     }
 }
+fn check_catalog_cancellation(cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|cancel| cancel.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err(Error::CancelledBeforeDecision);
+    }
+    Ok(())
+}
+
 pub fn validate_id(id: &str) -> Result<()> {
     let u = uuid::Uuid::parse_str(id).map_err(|_| Error::Corrupt("UUID".into()))?;
     if u.get_version_num() != 4 || u.get_variant() != uuid::Variant::RFC4122 || u.to_string() != id
@@ -644,6 +791,32 @@ impl Store {
         project_id: &str,
         payload: Value,
     ) -> Result<PublishReceipt> {
+        self.publish_catalog_revision(operation_id, project_id, payload, None, None)
+    }
+    pub fn publish_catalog_update(
+        &self,
+        operation_id: &str,
+        project_id: &str,
+        payload: Value,
+        expected_generation: u64,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<PublishReceipt> {
+        self.publish_catalog_revision(
+            operation_id,
+            project_id,
+            payload,
+            Some(expected_generation),
+            Some(cancel),
+        )
+    }
+    fn publish_catalog_revision(
+        &self,
+        operation_id: &str,
+        project_id: &str,
+        payload: Value,
+        expected_generation: Option<u64>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<PublishReceipt> {
         validate_id(operation_id)?;
         validate_id(project_id)?;
         if payload["project_id"] != project_id {
@@ -682,6 +855,7 @@ impl Store {
             }
             let digest = codec::digest(&fs::read(dir.join("manifest"))?);
             self.check_decision_capacity(&dir, &m.targets, None)?;
+            check_catalog_cancellation(cancel)?;
             self.record(
                 &self.local.join("source-fence"),
                 &Fence {
@@ -690,17 +864,34 @@ impl Store {
                     manifest_digest: Some(digest.clone()),
                 },
             )?;
+            self.check_cancel_before_decision(cancel, prior)?;
             self.record(&dir.join("decision"), &digest)?;
             self.redo(&dir, &m, None)?;
             return Ok(m.receipt);
         }
         self.admit_bytes(operation_id, resource::serialized_bytes(&payload)?, None)?;
         let path = format!("catalog/projects/{}/{}.md", &project_id[..2], project_id);
-        if self.root.join(&path).exists() {
-            return Err(Error::Stale(
-                "catalog exists; explicit update required".into(),
-            ));
+        if expected_generation.is_some_and(|generation| generation != prior) {
+            return Err(Error::Stale("catalog source changed".into()));
         }
+        let mut records = self.list_catalog_locked()?;
+        if let Some(current) = records
+            .iter_mut()
+            .find(|record| record["project_id"] == project_id)
+        {
+            if expected_generation.is_none() {
+                return Err(Error::Stale(
+                    "catalog exists; explicit update required".into(),
+                ));
+            }
+            *current = payload.clone();
+        } else if expected_generation.is_some() {
+            return Err(Error::NotFound(project_id.to_owned()));
+        } else {
+            records.push(payload.clone());
+        }
+        catalog::Catalog::new(records)?;
+        check_catalog_cancellation(cancel)?;
         fs::create_dir_all(&dir)?;
         let mut bytes = Vec::new();
         codec::write(
@@ -732,6 +923,7 @@ impl Store {
         self.record(&dir.join("manifest"), &m)?;
         self.check_decision_capacity(&dir, &m.targets, None)?;
         let md = codec::digest(&fs::read(dir.join("manifest"))?);
+        check_catalog_cancellation(cancel)?;
         self.record(
             &self.local.join("source-fence"),
             &Fence {
@@ -740,6 +932,7 @@ impl Store {
                 manifest_digest: Some(md.clone()),
             },
         )?;
+        self.check_cancel_before_decision(cancel, prior)?;
         self.record(&dir.join("decision"), &md)?;
         self.redo(&dir, &m, None)?;
         Ok(receipt)
@@ -761,7 +954,12 @@ impl Store {
         if frames.len() != 1 || frames[0].key != project_id {
             return Err(Error::Corrupt("catalog cardinality/identity".into()));
         }
-        codec::parse_json(&frames[0].payload)
+        let value = codec::parse_json(&frames[0].payload)?;
+        if value["project_id"] != project_id {
+            return Err(Error::Corrupt("catalog identity".into()));
+        }
+        catalog::state(&value)?;
+        Ok(value)
     }
     pub fn list_catalog(&self) -> Result<Vec<Value>> {
         let _l = self.lock()?;
@@ -769,28 +967,32 @@ impl Store {
         self.list_catalog_locked()
     }
     fn list_catalog_locked(&self) -> Result<Vec<Value>> {
-        let shards = match fs::read_dir(self.root.join("catalog/projects")) {
+        let shards = match fs::read_dir(self.safe_path("catalog/projects")?) {
             Ok(shards) => shards,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
         };
         let mut result = Vec::new();
         for shard in shards {
-            for entry in fs::read_dir(shard?.path())? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                return Err(Error::Corrupt("catalog shard".into()));
+            }
+            for entry in fs::read_dir(shard.path())? {
                 let entry = entry?;
                 if entry.path().extension().is_some_and(|e| e == "tmp") {
                     continue;
                 }
-                let frames =
-                    codec::read("catalog", &mut BufReader::new(File::open(entry.path())?))?;
-                if frames.len() != 1 {
-                    return Err(Error::Corrupt("catalog cardinality".into()));
+                let path = entry.path();
+                let id = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .ok_or_else(|| Error::Corrupt("catalog filename".into()))?;
+                validate_id(id)?;
+                if self.safe_path(&format!("catalog/projects/{}/{}.md", &id[..2], id))? != path {
+                    return Err(Error::Corrupt("catalog path identity".into()));
                 }
-                let value = codec::parse_json(&frames[0].payload)?;
-                if value["project_id"] != frames[0].key {
-                    return Err(Error::Corrupt("catalog identity".into()));
-                }
-                result.push(value);
+                result.push(self.read_catalog_locked(id)?);
                 if result.len() > 100_000 {
                     return Err(Error::Capacity);
                 }

@@ -252,6 +252,12 @@ impl Dispatcher for StoreDispatch {
                     let guard = self.stores.acquire_for_execution(&snapshot, control)?;
                     match other {
                         AdminCommand::ContinuitySave => guard.continuity_save(control),
+                        request @ (AdminCommand::ProjectList
+                        | AdminCommand::ProjectUpdate { .. }
+                        | AdminCommand::ProjectArchive { .. }
+                        | AdminCommand::ProjectMerge { .. }) => {
+                            guard.project_admin(request, control)
+                        }
                         AdminCommand::HistoryExport { memory_id, output } => {
                             guard.export_history(memory_id, output, control)
                         }

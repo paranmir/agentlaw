@@ -145,23 +145,22 @@ fn select_project(
     id: &str,
 ) -> Result<ConnectResponse> {
     validate_id(id)?;
-    match ctx.source.read_catalog(id) {
-        Ok(_) => {}
-        Err(agentlaw_storage::Error::NotFound(_)) => {
-            return Err(DomainError::new(
-                "project_not_found",
-                "Project identity does not exist.",
-            ))
-        }
-        Err(e) => return source(Err(e)),
-    }
+    require_active_project(ctx.source.read_catalog(id))?;
     let binding = &ctx.identity.binding_id;
     let connection = &mut ctx.control.connection;
     lookup.recheck_spellings(connection, binding)?;
     let direct = &lookup.direct;
     let associations = direct.associations(connection, binding)?;
     if associations.is_empty() {
-        if lookup.inherited_project(connection, binding)?.as_deref() != Some(id) {
+        let inherited = if let Some(inherited) = lookup.inherited_project(connection, binding)? {
+            let catalog = source(agentlaw_storage::catalog::Catalog::new(source(
+                ctx.source.list_catalog(),
+            )?))?;
+            existing_project(&catalog, &inherited)
+        } else {
+            None
+        };
+        if inherited.as_deref() != Some(id) {
             sql(connection.execute(
                 "INSERT INTO associations(binding,path,project) VALUES(?1,?2,?3)",
                 params![binding, direct.key, id],
@@ -169,15 +168,35 @@ fn select_project(
         }
     } else if associations.iter().any(|(_, project)| project != id) {
         let tx = sql(connection.transaction())?;
-        for (path, _) in associations {
-            sql(tx.execute(
-                "UPDATE associations SET project=?3 WHERE binding=?1 AND path=?2 AND project<>?3",
-                params![binding, path, id],
-            ))?;
-        }
+        replace_project_associations(&tx, binding, id, &associations)?;
         sql(tx.commit())?;
     }
     Ok(connection_response(&direct.requested, id))
+}
+
+fn replace_project_associations(
+    tx: &rusqlite::Transaction<'_>,
+    binding: &str,
+    project: &str,
+    associations: &[(String, String)],
+) -> Result<()> {
+    for (path, _) in associations {
+        sql(tx.execute(
+            "UPDATE associations SET project=?3 WHERE binding=?1 AND path=?2 AND project<>?3",
+            params![binding, path, project],
+        ))?;
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum ProjectCreationPayload {
+    Reconnect {
+        catalog: Value,
+        associations: Vec<(String, String)>,
+    },
+    New(Value),
 }
 
 fn create_project(
@@ -190,7 +209,12 @@ fn create_project(
     lookup.recheck_spellings(connection, binding)?;
     let direct = &lookup.direct;
     if let Some(id) = lookup.project(connection, binding)? {
-        return Ok(connection_response(&direct.requested, &id));
+        let catalog = source(agentlaw_storage::catalog::Catalog::new(source(
+            ctx.source.list_catalog(),
+        )?))?;
+        if let Some(id) = existing_project(&catalog, &id) {
+            return Ok(connection_response(&direct.requested, &id));
+        }
     }
     let creation = match direct.pending_creation(connection, binding)? {
         Some(creation) => creation,
@@ -210,6 +234,15 @@ fn create_project(
                 "repository_observations": [],
                 "catalog_revision": uuid::Uuid::new_v4().to_string(),
             });
+            let associations = direct.associations(connection, binding)?;
+            let payload = if associations.is_empty() {
+                ProjectCreationPayload::New(payload)
+            } else {
+                ProjectCreationPayload::Reconnect {
+                    catalog: payload,
+                    associations,
+                }
+            };
             let creation = ProjectCreation {
                 path: direct.key.clone(),
                 project,
@@ -217,13 +250,22 @@ fn create_project(
                 payload: encode(&payload)?,
             };
             sql(connection.execute(
-                "INSERT INTO project_creations(binding,path,project,operation,payload) VALUES(?1,?2,?3,?4,?5)",
+                "INSERT INTO project_creations(binding,path,project,operation,payload) VALUES(?1,?2,?3,?4,?5)
+                 ON CONFLICT(binding,path) DO UPDATE SET project=excluded.project,operation=excluded.operation,payload=excluded.payload,done=0
+                 WHERE project_creations.done=1",
                 params![binding, creation.path, creation.project, creation.operation, creation.payload],
             ))?;
             creation
         }
     };
     complete_project_creation(ctx.source, connection, binding, &creation)?;
+    if lookup.project(connection, binding)?.as_deref() != Some(creation.project.as_str()) {
+        return Err(DomainError::new(
+            crate::control::PROJECT_ASSOCIATIONS_CHANGED,
+            "The folder connection changed before project creation completed.",
+        )
+        .with_next_action(crate::control::PROJECT_ASSOCIATIONS_CHANGED_NEXT_ACTION));
+    }
     Ok(connection_response(&direct.requested, &creation.project))
 }
 
@@ -233,16 +275,38 @@ pub(crate) fn complete_project_creation(
     binding: &str,
     creation: &ProjectCreation,
 ) -> Result<()> {
-    source(store.publish_catalog(
-        &creation.operation,
-        &creation.project,
-        decode(&creation.payload)?,
-    ))?;
+    let payload: ProjectCreationPayload = decode(&creation.payload)?;
+    let (catalog, associations) = match payload {
+        ProjectCreationPayload::Reconnect {
+            catalog,
+            associations,
+        } => (catalog, Some(associations)),
+        ProjectCreationPayload::New(catalog) => (catalog, None),
+    };
+    source(store.publish_catalog(&creation.operation, &creation.project, catalog))?;
     let tx = sql(connection.transaction())?;
-    sql(tx.execute(
-        "INSERT INTO associations(binding,path,project) VALUES(?1,?2,?3) ON CONFLICT(binding,path) DO NOTHING",
-        params![binding, creation.path, creation.project],
-    ))?;
+    if let Some(associations) = associations {
+        // Preserve a newer explicit selection if recovery resumes after it.
+        let mut unchanged = true;
+        for (path, project) in &associations {
+            let current: Option<String> = sql(tx
+                .query_row(
+                    "SELECT project FROM associations WHERE binding=?1 AND path=?2",
+                    params![binding, path],
+                    |row| row.get(0),
+                )
+                .optional())?;
+            unchanged &= current.as_ref() == Some(project);
+        }
+        if unchanged {
+            replace_project_associations(&tx, binding, &creation.project, &associations)?;
+        }
+    } else {
+        sql(tx.execute(
+            "INSERT INTO associations(binding,path,project) VALUES(?1,?2,?3) ON CONFLICT(binding,path) DO NOTHING",
+            params![binding, creation.path, creation.project],
+        ))?;
+    }
     sql(tx.execute(
         "UPDATE project_creations SET done=1 WHERE binding=?1 AND path=?2 AND operation=?3",
         params![binding, creation.path, creation.operation],
@@ -348,6 +412,16 @@ pub(crate) fn publish_retained_parts(
             ))?;
             Ok(result)
         }
+        Err(agentlaw_storage::Error::ProjectScopeChanged) => {
+            let error = project_scope_changed();
+            let old = retained.batch.reference.observed_version.clone();
+            transition_to_review(&mut retained, vec![to_value(&error)?]);
+            save_pending_parts(connection, &retained, Some(&old))?;
+            let mut response = crate::prepare::pending_response(&retained, "resolution_required");
+            response["code"] = json!(error.code);
+            response["next_action"] = json!(error.next_action);
+            Ok(response)
+        }
         Err(
             error @ (agentlaw_storage::Error::CancelledBeforeDecision
             | agentlaw_storage::Error::Stale(_)),
@@ -421,12 +495,16 @@ pub(crate) fn publish_procedure_parts(
         }
         Err(
             error @ (agentlaw_storage::Error::CancelledBeforeDecision
-            | agentlaw_storage::Error::Stale(_)),
+            | agentlaw_storage::Error::Stale(_)
+            | agentlaw_storage::Error::ProjectScopeChanged),
         ) => {
             sql(connection.execute(
                 "UPDATE authoring_executions SET status='needs_review' WHERE token=?1",
                 params![token],
             ))?;
+            if matches!(error, agentlaw_storage::Error::ProjectScopeChanged) {
+                return Err(project_scope_changed());
+            }
             let cancelled = matches!(error, agentlaw_storage::Error::CancelledBeforeDecision);
             let code = if cancelled {
                 "cancelled"
@@ -971,7 +1049,8 @@ fn finish_prefix_execution(
             error @ (agentlaw_storage::Error::PrefixSelection { .. }
             | agentlaw_storage::Error::Stale(_)
             | agentlaw_storage::Error::CancelledBeforeDecision
-            | agentlaw_storage::Error::CoverageLost),
+            | agentlaw_storage::Error::CoverageLost
+            | agentlaw_storage::Error::ProjectScopeChanged),
         ) => {
             let error = match error {
                 agentlaw_storage::Error::Stale(_) | agentlaw_storage::Error::CoverageLost => DomainError::new("source_changed", "Source changed before publication.")

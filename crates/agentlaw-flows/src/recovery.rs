@@ -86,7 +86,9 @@ fn recover_authoring_parts(
                     params![encode(&result)?, token],
                 ))?;
             }
-            Err(agentlaw_storage::Error::Stale(_)) => {
+            Err(
+                agentlaw_storage::Error::Stale(_) | agentlaw_storage::Error::ProjectScopeChanged,
+            ) => {
                 sql(connection.execute(
                     "UPDATE authoring_executions SET status='needs_review' WHERE token=?1",
                     [token],

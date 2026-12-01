@@ -49,12 +49,29 @@ fn main() {
         cli::Parsed::Information(information) => println!("{information}"),
         cli::Parsed::Execute(command) => {
             let errors = ErrorPolicy::for_command(&command);
+            let project = matches!(&command, cli::Command::Project { .. });
             match cli::execute(command) {
+                Ok(Some(value)) if project => write_project_result(&value),
                 Ok(Some(value)) => println!("{value}"),
                 Ok(None) => {}
                 Err(error) => errors.report(&error),
             }
         }
+    }
+}
+
+fn write_project_result(value: &serde_json::Value) {
+    use std::io::{self, Write};
+    let mut output = io::stdout().lock();
+    if writeln!(output, "{value}")
+        .and_then(|()| output.flush())
+        .is_err()
+    {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "The project result could not be delivered. Run agentlaw project list to check the store."
+        );
+        std::process::exit(1);
     }
 }
 

@@ -28,6 +28,7 @@ pub(crate) fn source<T>(r: agentlaw_storage::Result<T>) -> Result<T> {
     r.map_err(|e| match e {
         agentlaw_storage::Error::InsufficientResource { .. } => { let mut error = DomainError::new("insufficient_resource", "Canonical work requires more available disk or memory; source and retained pending work were preserved. Free resources and retry."); error.retryable = true; error },
         agentlaw_storage::Error::ResourceUnknown(_) => { let mut error = DomainError::new("resource_status_unknown", "Available resource capacity could not be established; source and retained pending work were preserved. Retry after checking host resource status."); error.retryable = true; error },
+        agentlaw_storage::Error::ProjectScopeChanged => project_scope_changed(),
         agentlaw_storage::Error::Capacity => DomainError::new("source_payload_requires_spool", "Selected source requires file-backed delivery."),
         agentlaw_storage::Error::Stale(_) => DomainError::new("stale_memory_ref", "Source state changed; inspect current heads and retry review."),
         agentlaw_storage::Error::NotFound(_) => DomainError::new("memory_not_found", "Requested source identity is absent."),
@@ -384,13 +385,95 @@ impl ReadCtx<'_> {
             .control
             .reader()
             .project_associations(&self.identity.binding_id)?;
-        Ok(lookup
-            .project_from_rows(&rows)?
-            .map(|project_id| ProjectConnection {
+        let Some(project_id) = lookup.project_from_rows(&rows)? else {
+            return Ok(None);
+        };
+        let catalog = source(agentlaw_storage::catalog::Catalog::new(source(
+            self.source.list_catalog_for_discovery(),
+        )?))?;
+        Ok(
+            existing_project(&catalog, &project_id).map(|project_id| ProjectConnection {
                 project_id,
                 project_path: lookup.direct.requested.clone(),
-            }))
+            }),
+        )
     }
+}
+
+/// Existing legacy bindings can predate their portable catalog record.
+pub(crate) fn existing_project(
+    catalog: &agentlaw_storage::catalog::Catalog,
+    id: &str,
+) -> Option<String> {
+    if catalog.records().contains_key(id) {
+        catalog.active_terminal(id).map(str::to_owned)
+    } else {
+        Some(id.to_owned())
+    }
+}
+
+pub(crate) fn project_contexts(
+    catalog: &agentlaw_storage::catalog::Catalog,
+    context: &RequestContext,
+) -> Vec<RequestContext> {
+    let mut contexts = vec![context.clone()];
+    if let Some(project) = context.project_id.as_deref() {
+        contexts.extend(
+            catalog
+                .members(project)
+                .filter(|id| *id != project)
+                .map(|id| {
+                    let mut source = context.clone();
+                    source.project_id = Some(id.to_owned());
+                    source
+                }),
+        );
+    }
+    contexts
+}
+
+pub(crate) fn normalize_project_scope(
+    catalog: &agentlaw_storage::catalog::Catalog,
+    scope: &mut Applicability,
+) {
+    if let Some(terminal) = scope
+        .project_id
+        .as_deref()
+        .and_then(|id| catalog.terminal(id))
+    {
+        scope.project_id = Some(terminal.to_owned());
+    }
+}
+
+pub(crate) fn project_scope_changed() -> DomainError {
+    DomainError::new(
+        "project_state_conflict",
+        "The prepared project is no longer active under the same ID.",
+    )
+    .with_next_action(
+        "Prepare the write again from the project folder using its current connection.",
+    )
+}
+
+pub(crate) fn require_active_project(record: agentlaw_storage::Result<Value>) -> Result<()> {
+    let not_found =
+        || DomainError::new("project_not_found", "The selected project does not exist.");
+    let record = match record {
+        Err(agentlaw_storage::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(not_found())
+        }
+        Err(agentlaw_storage::Error::NotFound(_)) => return Err(not_found()),
+        other => source(other)?,
+    };
+    if source(agentlaw_storage::catalog::state(&record))?
+        != agentlaw_storage::catalog::State::Active
+    {
+        return Err(DomainError::new(
+            "project_state_conflict",
+            "Choose an active project ID.",
+        ));
+    }
+    Ok(())
 }
 
 fn observe_association_paths(
@@ -441,6 +524,23 @@ pub(crate) struct Snapshot {
     pub(crate) units: Vec<CurrentUnit>,
     pub(crate) basis: ReadSet,
     pub(crate) publication_basis: agentlaw_storage::ReadSet,
+}
+impl Snapshot {
+    pub(crate) fn normalize_project_scopes(
+        &mut self,
+        catalog: &agentlaw_storage::catalog::Catalog,
+    ) {
+        for state in self.states.values_mut() {
+            for memory in &mut state.heads {
+                normalize_project_scope(catalog, &mut memory.applicability);
+                for target in &mut memory.work_targets {
+                    if let Some(terminal) = catalog.terminal(&target.project_id) {
+                        target.project_id = terminal.to_owned();
+                    }
+                }
+            }
+        }
+    }
 }
 impl SourceSnapshot for Snapshot {
     fn match_memory_prefix(&self, _: &str) -> Result<PrefixMatch> {

@@ -141,6 +141,21 @@ pub struct InventoryFilter {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum AdminCommand {
     ContinuitySave,
+    ProjectList,
+    ProjectUpdate {
+        project_id: String,
+        name: Option<String>,
+        description: Option<String>,
+    },
+    ProjectArchive {
+        project_id: String,
+        confirm: bool,
+    },
+    ProjectMerge {
+        source: String,
+        target: String,
+        confirm: bool,
+    },
     HistoryExport {
         memory_id: String,
         output: PathBuf,
@@ -224,6 +239,7 @@ pub fn encode_admin(command: &AdminCommand) -> agentlaw_contracts::Result<Vec<u8
         AdminCommand::Audit => serde_json::json!({"audit":{}}),
         AdminCommand::Repair => serde_json::json!({"repair":{}}),
         AdminCommand::ImportList => serde_json::json!({"import_list":{}}),
+        AdminCommand::ProjectList => serde_json::json!({"project_list":{}}),
         _ => serde_json::to_value(command)
             .map_err(|e| agentlaw_contracts::DomainError::new("invalid_input", e.to_string()))?,
     };
@@ -296,7 +312,7 @@ pub fn decode_body(kind: RequestKind, body: &[u8]) -> Result<Classified, RejectR
                 let (key, fields) = map.iter().next().unwrap();
                 if matches!(
                     key.as_str(),
-                    "continuity_save" | "audit" | "repair" | "import_list"
+                    "continuity_save" | "audit" | "repair" | "import_list" | "project_list"
                 ) {
                     if !fields.as_object().is_some_and(|fields| fields.is_empty()) {
                         return Err(RejectReason::InvalidBody(

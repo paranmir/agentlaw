@@ -323,6 +323,7 @@ impl Store {
         let base = self
             .safe_path("catalog/projects")
             .map_err(|error| audit_source_error(&self.root.join("catalog/projects"), error))?;
+        let mut records = Vec::new();
         if let Some(shards) = source_entries(&base)? {
             for shard in shards {
                 let shard = shard.map_err(|error| audit_io(&base, error))?;
@@ -359,16 +360,21 @@ impl Store {
                     let file = File::open(&path).map_err(|error| audit_io(&path, error))?;
                     let frames = codec::read("catalog", &mut BufReader::new(file))
                         .map_err(|error| audit_source_error(&path, error))?;
-                    if frames.len() != 1
-                        || frames[0].kind != "project"
-                        || frames[0].key != id
-                        || codec::parse_json(&frames[0].payload)?["project_id"] != id
-                    {
+                    if frames.len() != 1 || frames[0].kind != "project" || frames[0].key != id {
                         return Err(Error::Corrupt("catalog identity/cardinality".into()));
+                    }
+                    let record = codec::parse_json(&frames[0].payload)?;
+                    if record["project_id"] != id {
+                        return Err(Error::Corrupt("catalog identity".into()));
+                    }
+                    records.push(record);
+                    if records.len() > 100_000 {
+                        return Err(Error::Capacity);
                     }
                 }
             }
         }
+        catalog::Catalog::new(records)?;
         Ok(report)
     }
 }

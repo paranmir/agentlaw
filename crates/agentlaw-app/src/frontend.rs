@@ -30,9 +30,22 @@ impl RuntimeBackend {
         crate::update::managed::check_frontend_start(&self.state)?;
         let client = self.client().map_err(|e| error(e, false))?;
         let binding = client.resolve_binding().map_err(|e| error(e, false))?;
-        client
-            .admin(binding, command, control)
-            .map_err(|e| error(e, false))
+        client.admin(binding, command, control).map_err(|failure| {
+            let mut result = error(failure, false);
+            if result.code == "execution_outcome_unknown"
+                && matches!(
+                    command,
+                    protocol::AdminCommand::ProjectUpdate { .. }
+                        | protocol::AdminCommand::ProjectArchive { confirm: true, .. }
+                        | protocol::AdminCommand::ProjectMerge { confirm: true, .. }
+                )
+            {
+                result = result.with_next_action(
+                    "Run agentlaw project list to check the current project state before retrying.",
+                );
+            }
+            result
+        })
     }
     pub fn health(&mut self) -> Result<agentlaw_runtime::ports::HealthSnapshot> {
         self.client()
