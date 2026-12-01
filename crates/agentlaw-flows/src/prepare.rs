@@ -1,4 +1,5 @@
 //! Write review: pending batches, overlap checks and procedure authoring.
+use crate::control::ProjectLookup;
 use crate::read::{procedure_output, Channels};
 use crate::semantic::{PiecePlan, PieceVectorReuse, SemanticError};
 use crate::store::*;
@@ -128,11 +129,9 @@ impl Preparation for ReadPreparation<'_, '_, '_> {
     }
     fn context(&self, path: Option<&str>) -> Result<RequestContext> {
         let project_id = if let Some(path) = path {
-            absolute_project_path(path)?;
             Some(
                 self.ctx
-                    .control
-                    .exact_association(&self.ctx.identity.binding_id, path)?
+                    .project_connection(path)?
                     .ok_or_else(|| {
                         DomainError::new(
                             "project_connection_required",
@@ -155,16 +154,19 @@ impl Preparation for ReadPreparation<'_, '_, '_> {
     fn load(&self, reference: &PendingBatchRef) -> Result<(Retained, String, Option<String>)> {
         self.ctx
             .control
+            .reader()
             .load_pending(&self.ctx.identity.binding_id, reference)
     }
     fn authoring_result(&self, token: &str) -> Result<Option<(String, String, Option<String>)>> {
         self.ctx
             .control
+            .reader()
             .authoring_result(&self.ctx.identity.binding_id, token)
     }
     fn authoring_basis(&self, token: &str) -> Result<Option<String>> {
         self.ctx
             .control
+            .reader()
             .authoring_basis(&self.ctx.identity.binding_id, token)
     }
     fn material(
@@ -484,9 +486,6 @@ pub fn prepare_connect(ctx: &ReadCtx<'_>, request: ConnectRequest) -> Result<Pre
             "Select a different store through installation configuration.",
         ));
     }
-    let existing = ctx
-        .control
-        .exact_association(&ctx.identity.binding_id, &request.project_path)?;
     let follow_up = (request.restore_context == Some(true)).then(|| crate::apply::FollowUp {
         restore: true,
         recall_for: request.recall_for.clone(),
@@ -501,6 +500,7 @@ pub fn prepare_connect(ctx: &ReadCtx<'_>, request: ConnectRequest) -> Result<Pre
             })?)
         }
         ConnectIntent::Connect => {
+            let lookup = ctx.project_lookup(&request.project_path)?;
             let id = request
                 .project_id
                 .as_ref()
@@ -516,35 +516,35 @@ pub fn prepare_connect(ctx: &ReadCtx<'_>, request: ConnectRequest) -> Result<Pre
                 }
                 Err(error) => return source(Err(error)),
             }
-            ConnectPlanKind::Select {
-                path: request.project_path.clone(),
-                project_id: id.clone(),
+            if lookup.is_exact() {
+                ConnectPlanKind::Select {
+                    path: request.project_path,
+                    project_id: id.clone(),
+                }
+            } else {
+                ConnectPlanKind::SelectFolder {
+                    lookup,
+                    project_id: id.clone(),
+                }
             }
         }
         ConnectIntent::Create => {
-            if let Some(connection) = existing {
-                ConnectPlanKind::Discovered(ConnectResponse {
-                    code: None,
-                    project_connection: Some(connection),
-                    candidates: vec![],
-                    recall_result: None,
-                })
+            let lookup = ctx.project_lookup(&request.project_path)?;
+            let existing = ctx.connection_for_lookup(&lookup)?;
+            let new_project = if existing.is_some() {
+                None
             } else {
-                let name = request.project_name.as_ref().ok_or_else(|| {
+                let name = request.project_name.ok_or_else(|| {
                     DomainError::new("invalid_input", "project_name is required.")
                 })?;
-                let project_id = uuid::Uuid::new_v4().to_string();
-                let payload = json!({"project_id":project_id,"name":name,"description":request.project_description,"aliases":[],"repository_observations":[],"catalog_revision":uuid::Uuid::new_v4().to_string()});
-                ConnectPlanKind::Create {
-                    path: request.project_path.clone(),
-                    saga: ProjectSaga {
-                        path: request.project_path,
-                        project_id,
-                        operation_id: uuid::Uuid::new_v4(),
-                        payload,
-                        resume: false,
-                    },
-                }
+                Some(NewProject {
+                    name,
+                    description: request.project_description,
+                })
+            };
+            ConnectPlanKind::Create {
+                lookup,
+                new_project,
             }
         }
     };
@@ -584,16 +584,23 @@ pub struct ConnectPlan {
     pub(crate) follow_up: Option<crate::apply::FollowUp>,
 }
 pub(crate) enum ConnectPlanKind {
-    Select { path: String, project_id: String },
-    Create { path: String, saga: ProjectSaga },
+    Select {
+        path: String,
+        project_id: String,
+    },
+    SelectFolder {
+        lookup: ProjectLookup,
+        project_id: String,
+    },
+    Create {
+        lookup: ProjectLookup,
+        new_project: Option<NewProject>,
+    },
     Discovered(ConnectResponse),
 }
-pub struct ProjectSaga {
-    pub(crate) path: String,
-    pub(crate) project_id: String,
-    pub(crate) operation_id: uuid::Uuid,
-    pub(crate) payload: Value,
-    pub(crate) resume: bool,
+pub(crate) struct NewProject {
+    pub(crate) name: String,
+    pub(crate) description: Option<String>,
 }
 
 pub(crate) fn requires_overlap(

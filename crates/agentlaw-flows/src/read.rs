@@ -148,6 +148,7 @@ pub fn pending_inspect(ctx: &ReadCtx<'_>, request: &RememberRequest) -> Result<V
             evidence => match (
                 evidence,
                 ctx.control
+                    .reader()
                     .prefix_execution_outcome(&ctx.identity.binding_id, operation)?,
             ) {
                 (_, Some(PrefixExecutionOutcome::Rejected(code))) => {
@@ -199,6 +200,7 @@ pub fn pending_inspect(ctx: &ReadCtx<'_>, request: &RememberRequest) -> Result<V
         .as_ref()
         .ok_or_else(|| DomainError::new("invalid_input", "pending_batch_ref is required."))?;
     ctx.control
+        .reader()
         .pending_inspect(&ctx.identity.binding_id, reference)
 }
 pub(crate) struct Channels {

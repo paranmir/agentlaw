@@ -207,7 +207,10 @@ for the current contract. Do not fabricate IDs or observed versions.
 ```
 
 For project work the agent supplies the actual folder observed through its
-harness. Neither the MCP working directory nor the executable directory identifies
+harness. In a linked Git worktree, pass its root and keep work targets relative
+to that root. With Git 2.36 or later, Agentlaw uses the main worktree's project
+when the linked worktree has no direct connection. With an older installed Git,
+Agentlaw looks for project candidates. Neither the MCP working directory nor the executable directory identifies
 that project. One discovered project candidate alone does not authorize binding.
 
 Recall combines scope-filtered discovery with exact rules, Task context and

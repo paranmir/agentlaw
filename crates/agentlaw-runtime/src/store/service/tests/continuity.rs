@@ -1665,3 +1665,1576 @@ fn assert_rule_group(result: &Value, applicability: Value, id: &Value, body: &st
         json!([{"memory_id":id,"what_to_remember":body}])
     );
 }
+
+struct ProjectRequests {
+    runtime: Fixture,
+}
+
+impl ProjectRequests {
+    fn open(root: &Path, name: &str) -> Self {
+        let store = root.join(name);
+        std::fs::create_dir_all(&store).unwrap();
+        Self {
+            runtime: Fixture::open(store.join("source"), store.join("local"), "user").unwrap(),
+        }
+    }
+
+    fn request(&mut self, input: Value) -> Result<Value> {
+        let request = parse_request(&input.to_string())?;
+        self.runtime.call(request)
+    }
+
+    fn connect(&mut self, path: &Path, intent: &str, fields: Value) -> Result<Value> {
+        let mut input =
+            json!({"action":"connect_project_memory","intent":intent,"project_path":path});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        self.request(input)
+    }
+
+    fn create(&mut self, path: &Path, name: &str) -> Value {
+        let response = self
+            .connect(path, "create", json!({"project_name":name}))
+            .unwrap();
+        let project = response["project_connection"]["project_id"].clone();
+        assert!(project.is_string(), "{response}");
+        assert_connection(&response, path, &project);
+        project
+    }
+
+    fn discover(&mut self, path: &Path) -> Result<Value> {
+        self.connect(path, "discover", json!({}))
+    }
+
+    fn recall(&mut self, path: &Path) -> Value {
+        self.request(json!({"action":"recall","project_path":path,"recall_for":"Resume current work","include_active_tasks":true})).unwrap()
+    }
+
+    fn remember(&mut self, path: Option<&Path>, fields: Value) -> Result<Value> {
+        let mut memory = json!({"operation":"create","evidence":"Observed while working"});
+        memory
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let mut input = json!({"action":"remember_this","memories":[memory]});
+        if let Some(path) = path {
+            input["project_path"] = json!(path);
+        }
+        self.request(input)
+    }
+
+    fn rule(&mut self, path: Option<&Path>, scope: &str, body: &str) -> Value {
+        let outcome = self
+            .remember(
+                path,
+                json!({"what_to_remember":body,"applies_to":[scope],"is_rule":true}),
+            )
+            .unwrap();
+        remembered_id(&outcome)
+    }
+
+    fn task(&mut self, path: &Path) -> Value {
+        let outcome = self.remember(Some(path), json!({
+            "what_to_remember":"# Objective\nComplete the migration.\n# Current position\nInputs validated.\n# Resume point\nReview the result.\n# References\nMigration checklist.\n",
+            "applies_to":["project"], "in_working_set":true
+        })).unwrap();
+        remembered_id(&outcome)
+    }
+
+    fn database(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.runtime.0.service.identity.local.join("control.sqlite"))
+            .unwrap()
+    }
+
+    fn add_legacy_association(&self, path: &Path, project: &Value) {
+        let binding = &self.runtime.0.service.identity.binding_id;
+        self.database()
+            .execute(
+                "INSERT INTO associations(binding,path,project) VALUES(?1,?2,?3)",
+                (binding, path.to_str().unwrap(), project.as_str().unwrap()),
+            )
+            .unwrap();
+    }
+
+    fn associations(&self) -> Vec<(String, String)> {
+        let db = self.database();
+        let mut statement = db
+            .prepare("SELECT path,project FROM associations ORDER BY binding,path")
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn catalog(&self) -> Vec<Value> {
+        self.runtime.0.service.source.list_catalog().unwrap()
+    }
+
+    fn state(
+        &self,
+    ) -> (
+        Vec<(String, String)>,
+        Vec<Value>,
+        agentlaw_storage::published::SourcePosition,
+    ) {
+        let position = self
+            .runtime
+            .0
+            .service
+            .source
+            .read_snapshot()
+            .unwrap()
+            .position()
+            .clone();
+        (self.associations(), self.catalog(), position)
+    }
+}
+
+fn remembered_id(response: &Value) -> Value {
+    assert_eq!(response["status"], "remembered", "{response}");
+    let id = response["results"][0]["memory_ref"]["memory_id"].clone();
+    assert!(id.is_string(), "{response}");
+    id
+}
+
+fn assert_connection(response: &Value, path: &Path, id: &Value) {
+    assert_eq!(
+        response["project_connection"],
+        json!({"project_id":id,"project_path":path}),
+        "{response}"
+    );
+}
+
+fn project_folder(parent: &Path, name: &str) -> PathBuf {
+    let path = parent.join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn fixture_git<I, S>(path: &Path, args: I) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args([
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args);
+    let output = cmd.output().unwrap();
+    assert!(output.status.success(), "{cmd:?}: {output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn main_repository(parent: &Path, name: &str) -> PathBuf {
+    let path = project_folder(parent, name);
+    fixture_git(&path, ["init", "--quiet"]);
+    fixture_git(
+        &path,
+        ["commit", "--quiet", "--allow-empty", "-m", "Initial commit"],
+    );
+    path
+}
+
+fn add_worktree(main: &Path, path: &Path) {
+    fixture_git(
+        main,
+        [
+            Path::new("worktree"),
+            Path::new("add"),
+            Path::new("--quiet"),
+            Path::new("--detach"),
+            path,
+            Path::new("HEAD"),
+        ],
+    );
+}
+
+struct LinkedProject {
+    dir: tempfile::TempDir,
+    main: PathBuf,
+    linked: PathBuf,
+}
+
+impl LinkedProject {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let main = main_repository(dir.path(), "main project");
+        let linked = dir.path().join("linked work");
+        add_worktree(&main, &linked);
+        Self { dir, main, linked }
+    }
+
+    fn requests(&self) -> ProjectRequests {
+        ProjectRequests::open(self.dir.path(), "memory store")
+    }
+}
+
+fn assert_unconnected(requests: &mut ProjectRequests, folder: &Path) {
+    let before = requests.state();
+    let outcome = requests.discover(folder).unwrap();
+    assert_eq!(outcome["code"], "project_connection_required", "{outcome}");
+    assert!(outcome.get("project_connection").is_none(), "{outcome}");
+    assert_eq!(requests.state(), before);
+}
+
+fn assert_project_rule(response: &Value, project: &Value, id: &Value, body: &str) {
+    assert!(response.get("code").is_none(), "{response}");
+    assert_rule_group(
+        response,
+        json!({"scope":["project"],"project_id":project}),
+        id,
+        body,
+    );
+    assert_eq!(response["rules"].as_array().unwrap().len(), 1, "{response}");
+}
+
+fn assert_location_error(error: &DomainError, required_guidance: &str) {
+    assert_eq!(error.code, "project_location_unavailable", "{error}");
+    assert!(!error.retryable, "{error:?}");
+    let guidance = error
+        .next_action
+        .as_deref()
+        .expect("Location failure must guide recovery")
+        .to_lowercase();
+    assert!(guidance.contains(required_guidance), "{guidance}");
+}
+
+// WT-11
+#[test]
+fn fr_03_7_missing_folder_with_empty_catalog_requires_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    let path = dir.path().join("missing");
+    let result = requests.recall(&path);
+    assert_eq!(result["code"], "project_connection_required", "{result}");
+    assert_eq!(result["candidates"], json!([]), "{result}");
+    assert!(requests.catalog().is_empty());
+}
+
+fn legacy_alias_conflict(
+    requests: &mut ProjectRequests,
+    folder: &Path,
+    parent: &Path,
+) -> (Value, Value, PathBuf) {
+    let first = requests.create(folder, "First project");
+    let other = project_folder(parent, "other project");
+    let second = requests.create(&other, "Second project");
+    // Older clients could retain the second literal spelling separately.
+    let alias = folder.join(".");
+    requests.add_legacy_association(&alias, &second);
+    (first, second, other)
+}
+
+// WT-13
+#[test]
+fn fr_03_7_conflicting_legacy_spellings_block_project_memory_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    let folder = project_folder(dir.path(), "project");
+    legacy_alias_conflict(&mut requests, &folder, dir.path());
+    let before = requests.state();
+    let error = requests.remember(Some(&folder), json!({
+        "what_to_remember":"This change must wait for project selection.","applies_to":["project"]
+    })).unwrap_err();
+    assert_eq!(error.code, "project_association_conflict");
+    assert!(!error.retryable);
+    let action = error.next_action.unwrap().to_lowercase();
+    assert!(
+        action.contains("connect") && (action.contains("select") || action.contains("choose")),
+        "{action}"
+    );
+    assert_eq!(requests.state(), before);
+}
+
+// WT-14
+#[test]
+fn fr_03_7_explicit_selection_resolves_both_spellings_only_for_that_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    let folder = project_folder(dir.path(), "project");
+    let (first, second, other) = legacy_alias_conflict(&mut requests, &folder, dir.path());
+    let alias = folder.join(".");
+    let result = requests
+        .connect(&folder, "connect", json!({"project_id":first}))
+        .unwrap();
+    assert_connection(&result, &folder, &first);
+    for path in [&folder, &alias] {
+        assert_connection(&requests.discover(path).unwrap(), path, &first);
+    }
+    assert_connection(&requests.discover(&other).unwrap(), &other, &second);
+}
+
+// WT-15
+#[test]
+fn fr_03_7_linked_worktree_recall_restores_main_project_rules_and_task() {
+    let trees = LinkedProject::new();
+    let mut requests = trees.requests();
+    let project = requests.create(&trees.main, "Main project");
+    let body = "Review deployment inputs before proceeding.";
+    let rule = requests.rule(Some(&trees.main), "project", body);
+    let task = requests.task(&trees.main);
+    let before = requests.associations();
+    let outcome = requests.recall(&trees.linked);
+    assert_project_rule(&outcome, &project, &rule, body);
+    assert_eq!(outcome["active_task_count"], 1, "{outcome}");
+    assert_eq!(outcome["active_task_handoff"]["memory_id"], task);
+    let handoff = &outcome["active_task_handoff"]["current_heads"][0];
+    assert_eq!(handoff["objective"], "Complete the migration.\n");
+    assert_eq!(handoff["current_position"], "Inputs validated.\n");
+    assert_eq!(handoff["resume_point"], "Review the result.\n");
+    assert!(outcome.get("partial_recall").is_none(), "{outcome}");
+    assert!(outcome.get("code").is_none(), "{outcome}");
+    assert_eq!(requests.associations(), before);
+}
+
+// WT-16
+#[test]
+fn fr_03_7_linked_worktree_discovery_returns_requested_folder_and_main_project() {
+    let trees = LinkedProject::new();
+    let mut requests = trees.requests();
+    let project = requests.create(&trees.main, "Main project");
+    let before = requests.state();
+    for _ in 0..2 {
+        let outcome = requests.discover(&trees.linked).unwrap();
+        assert_connection(&outcome, &trees.linked, &project);
+        assert_eq!(
+            outcome,
+            json!({"project_connection":{"project_id":project,"project_path":trees.linked}})
+        );
+    }
+    assert_eq!(requests.state(), before);
+}
+
+// WT-17
+#[test]
+fn fr_03_7_linked_worktree_create_reuses_main_catalog_without_writing() {
+    let trees = LinkedProject::new();
+    let mut requests = trees.requests();
+    let project = requests.create(&trees.main, "Main project");
+    let before = requests.state();
+    let outcome = requests
+        .connect(
+            &trees.linked,
+            "create",
+            json!({"project_name":"Another project"}),
+        )
+        .unwrap();
+    assert_connection(&outcome, &trees.linked, &project);
+    assert_connection(
+        &requests.discover(&trees.linked).unwrap(),
+        &trees.linked,
+        &project,
+    );
+    assert_eq!(requests.state(), before);
+}
+
+// WT-18
+#[test]
+fn fr_03_7_linked_worktree_can_select_a_different_project_without_rebinding_main() {
+    let trees = LinkedProject::new();
+    let mut requests = trees.requests();
+    let main_project = requests.create(&trees.main, "Main project");
+    let main_body = "Review the deployment schedule.";
+    let main_rule = requests.rule(Some(&trees.main), "project", main_body);
+    let other = project_folder(trees.dir.path(), "other project");
+    let other_project = requests.create(&other, "Other project");
+    let other_body = "Record benchmark results before publishing.";
+    let other_rule = requests.rule(Some(&other), "project", other_body);
+    let outcome = requests
+        .connect(
+            &trees.linked,
+            "connect",
+            json!({"project_id":other_project}),
+        )
+        .unwrap();
+    assert_connection(&outcome, &trees.linked, &other_project);
+    assert_connection(
+        &requests.discover(&trees.linked).unwrap(),
+        &trees.linked,
+        &other_project,
+    );
+    assert_connection(
+        &requests.discover(&trees.main).unwrap(),
+        &trees.main,
+        &main_project,
+    );
+    assert_project_rule(
+        &requests.recall(&trees.linked),
+        &other_project,
+        &other_rule,
+        other_body,
+    );
+    assert_project_rule(
+        &requests.recall(&trees.main),
+        &main_project,
+        &main_rule,
+        main_body,
+    );
+}
+
+// WT-19
+#[test]
+fn fr_03_7_selecting_inherited_project_does_not_write_direct_association() {
+    let trees = LinkedProject::new();
+    let mut requests = trees.requests();
+    let project = requests.create(&trees.main, "Main project");
+    let before = requests.associations();
+    let outcome = requests
+        .connect(&trees.linked, "connect", json!({"project_id":project}))
+        .unwrap();
+    assert_connection(&outcome, &trees.linked, &project);
+    assert_eq!(requests.associations(), before);
+}
+
+// WT-20
+#[test]
+fn fr_03_7_linked_worktree_without_main_connection_does_not_inherit_sibling() {
+    let trees = LinkedProject::new();
+    let sibling = trees.dir.path().join("other worktree");
+    add_worktree(&trees.main, &sibling);
+    let mut requests = trees.requests();
+    requests.create(&sibling, "Sibling project");
+    requests.rule(Some(&sibling), "project", "Review the sibling release.");
+    requests.task(&sibling);
+    let user_body = "Use a checklist for migration.";
+    let user = requests.rule(None, "user", user_body);
+    let machine_body = "Use the local test service.";
+    let machine = requests.rule(None, "machine", machine_body);
+    let before = requests.associations();
+    let result = requests.recall(&trees.linked);
+    assert_eq!(result["code"], "project_connection_required", "{result}");
+    let partial = &result["partial_recall"];
+    assert_eq!(partial["rules"].as_array().unwrap().len(), 2, "{result}");
+    assert_rule_group(partial, json!({"scope":["user"]}), &user, user_body);
+    assert_rule_group(
+        partial,
+        json!({"scope":["machine"],"machine_id":requests.runtime.machine_id()}),
+        &machine,
+        machine_body,
+    );
+    assert!(partial.get("active_task_count").is_none(), "{result}");
+    assert_eq!(requests.associations(), before);
+}
+
+// WT-21
+#[test]
+fn fr_03_7_separate_clone_of_same_remote_does_not_inherit() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = main_repository(dir.path(), "origin");
+    let first = dir.path().join("clone one");
+    let second = dir.path().join("clone two");
+    for clone in [&first, &second] {
+        fixture_git(
+            dir.path(),
+            [Path::new("clone"), Path::new("--quiet"), &original, clone],
+        );
+    }
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    let remote = fixture_git(&second, ["remote", "get-url", "origin"]);
+    assert_eq!(fixture_git(&first, ["remote", "get-url", "origin"]), remote);
+    let created = requests
+        .connect(
+            &first,
+            "create",
+            json!({
+                "project_name":"Original project", "clues":{"repository_url":remote.trim()}
+            }),
+        )
+        .unwrap();
+    let project = created["project_connection"]["project_id"].clone();
+    assert!(project.is_string(), "{created}");
+    let before = requests.state();
+    let outcome = requests
+        .connect(
+            &second,
+            "discover",
+            json!({"clues":{"repository_url":remote.trim()}}),
+        )
+        .unwrap();
+    assert_eq!(outcome["code"], "project_connection_required", "{outcome}");
+    assert!(outcome.get("project_connection").is_none(), "{outcome}");
+    assert_eq!(requests.state(), before);
+    assert_connection(&requests.discover(&first).unwrap(), &first, &project);
+}
+
+// WT-22
+#[test]
+fn fr_03_7_ordinary_subdirectory_does_not_inherit() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = main_repository(dir.path(), "outer project");
+    let child = project_folder(&main, "src");
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    requests.create(&main, "Outer project");
+    assert_unconnected(&mut requests, &child);
+}
+
+// WT-23
+#[test]
+fn fr_03_7_nested_repository_does_not_inherit_outer_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = main_repository(dir.path(), "outer project");
+    let nested = main_repository(&main, "nested");
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    requests.create(&main, "Outer project");
+    assert_unconnected(&mut requests, &nested);
+}
+
+// WT-24
+#[test]
+fn fr_03_7_checked_out_submodule_does_not_inherit_outer_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = main_repository(dir.path(), "outer project");
+    let origin = main_repository(dir.path(), "submodule origin");
+    fixture_git(
+        &main,
+        [
+            Path::new("-c"),
+            Path::new("protocol.file.allow=always"),
+            Path::new("submodule"),
+            Path::new("add"),
+            Path::new("--quiet"),
+            &origin,
+            Path::new("dependency"),
+        ],
+    );
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    requests.create(&main, "Outer project");
+    assert_unconnected(&mut requests, &main.join("dependency"));
+}
+
+// WT-25
+#[test]
+fn fr_03_7_worktree_of_bare_repository_has_no_main_project_to_inherit() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = main_repository(dir.path(), "origin");
+    let bare = dir.path().join("bare");
+    fixture_git(
+        dir.path(),
+        [
+            Path::new("clone"),
+            Path::new("--quiet"),
+            Path::new("--bare"),
+            &origin,
+            &bare,
+        ],
+    );
+    let linked = dir.path().join("linked");
+    add_worktree(&bare, &linked);
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    requests.create(&bare, "Bare folder association");
+    assert_unconnected(&mut requests, &linked);
+}
+
+fn unregistered_copy(trees: &LinkedProject) -> PathBuf {
+    // The source worktree has an empty checkout, so .git is its only file.
+    let parent = project_folder(trees.dir.path(), "copies");
+    let copy = project_folder(&parent, trees.linked.file_name().unwrap().to_str().unwrap());
+    std::fs::copy(trees.linked.join(".git"), copy.join(".git")).unwrap();
+    copy
+}
+
+// WT-26
+#[test]
+fn fr_03_7_copied_worktree_without_registration_does_not_inherit() {
+    let trees = LinkedProject::new();
+    let copy = unregistered_copy(&trees);
+    let mut requests = trees.requests();
+    requests.create(&trees.main, "Main project");
+    assert_unconnected(&mut requests, &copy);
+}
+
+// WT-27
+#[test]
+fn fr_03_7_nested_repositories_inherit_only_their_own_main_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = main_repository(dir.path(), "outer project");
+    let nested = main_repository(&outer, "nested");
+    let linked = dir.path().join("nested worktree");
+    add_worktree(&nested, &linked);
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    let outer_project = requests.create(&outer, "Outer project");
+    let nested_project = requests.create(&nested, "Nested project");
+    assert_ne!(outer_project, nested_project);
+    for _ in 0..2 {
+        assert_connection(
+            &requests.discover(&linked).unwrap(),
+            &linked,
+            &nested_project,
+        );
+    }
+}
+
+fn remember_work_target(
+    requests: &mut ProjectRequests,
+    folder: &Path,
+    project: &Value,
+    path: &str,
+    kind: &str,
+    body: &str,
+) -> Value {
+    let outcome = requests
+        .remember(
+            Some(folder),
+            json!({
+                "what_to_remember":body,"applies_to":["project"],
+                "work_targets":[{"project_id":project,"path":path,"kind":kind,"reading":"required"}]
+            }),
+        )
+        .unwrap();
+    remembered_id(&outcome)
+}
+
+fn recall_work_target(requests: &mut ProjectRequests, folder: &Path, target: &str) -> Value {
+    requests
+        .request(
+            json!({"action":"recall","project_path":folder,"recall_for":"Resume current work",
+        "work_targets":[{"path":target,"kind":"file"}]}),
+        )
+        .unwrap()
+}
+
+fn assert_required_target(
+    response: &Value,
+    id: &Value,
+    project: &Value,
+    target: &str,
+    kind: &str,
+    body: &str,
+) {
+    assert!(response.get("code").is_none(), "{response}");
+    let memories = response["memories"].as_array().unwrap();
+    let matches: Vec<_> = memories
+        .iter()
+        .filter(|entry| entry["memory_id"] == *id)
+        .collect();
+    assert_eq!(matches.len(), 1, "{response}");
+    let memory = matches[0];
+    let head = &memory["current_heads"][0];
+    assert_eq!(head["what_to_remember"], body, "{response}");
+    assert_eq!(head["applicability"]["project_id"], *project, "{response}");
+    assert_eq!(
+        head["work_targets"],
+        json!([{"project_id":project,"path":target,"kind":kind,"reading":"required"}]),
+        "{response}"
+    );
+}
+
+// WT-28
+#[test]
+fn fr_07_3_required_file_relative_path_matches_both_roots_when_only_linked_has_file() {
+    let trees = LinkedProject::new();
+    let source_dir = project_folder(&trees.linked, "src");
+    std::fs::write(source_dir.join("pay.rs"), "// Build payment requests.\n").unwrap();
+    fixture_git(&trees.linked, ["switch", "-c", "payment-source"]);
+    fixture_git(&trees.linked, ["add", "src/pay.rs"]);
+    fixture_git(
+        &trees.linked,
+        ["commit", "--quiet", "-m", "Add payment source"],
+    );
+    let target = "src/pay.rs";
+    assert!(!trees.main.join(target).exists());
+    assert!(trees.linked.join(target).is_file());
+    let mut requests = trees.requests();
+    let project = requests.create(&trees.main, "Main project");
+    let body = "Round amounts at the API boundary.";
+    let id = remember_work_target(&mut requests, &trees.main, &project, target, "file", body);
+    for root in [&trees.main, &trees.linked] {
+        let response = recall_work_target(&mut requests, root, target);
+        assert_required_target(&response, &id, &project, target, "file", body);
+    }
+}
+
+// WT-29
+#[test]
+fn fr_07_3_required_directory_saved_from_linked_worktree_matches_main() {
+    let trees = LinkedProject::new();
+    let mut requests = trees.requests();
+    let project = requests.create(&trees.main, "Main project");
+    let body = "Keep reconciliation independent of payment submission.";
+    let id = remember_work_target(
+        &mut requests,
+        &trees.linked,
+        &project,
+        "src/pay",
+        "directory",
+        body,
+    );
+    let response = recall_work_target(&mut requests, &trees.main, "src/pay/a.rs");
+    assert_required_target(&response, &id, &project, "src/pay", "directory", body);
+}
+
+// WT-30
+#[test]
+fn fr_07_3_shared_project_required_target_preserves_case_and_component_boundaries() {
+    let trees = LinkedProject::new();
+    let mut requests = trees.requests();
+    let project = requests.create(&trees.main, "Main project");
+    let body = "Keep reconciliation independent of payment submission.";
+    let id = remember_work_target(
+        &mut requests,
+        &trees.main,
+        &project,
+        "src/pay",
+        "directory",
+        body,
+    );
+    for target in ["src/payment/a.rs", "Src/pay/a.rs"] {
+        let response = recall_work_target(&mut requests, &trees.linked, target);
+        assert!(response.get("code").is_none(), "{response}");
+        assert!(
+            !response["memories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["memory_id"] == id),
+            "{response}"
+        );
+        if let Some(candidate) = selected_memory(&response, &id) {
+            assert!(
+                !candidate["retrieval_paths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|path| path["via"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("work_target"))),
+                "{response}"
+            );
+        }
+    }
+}
+
+fn in_project_test_process(name: &str, root: &Path, environment: &[(&str, &Path)]) {
+    let module = module_path!().split_once("::").unwrap().1;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .current_dir(root)
+        .env("AGENTLAW_TEST_PROJECT_ROOT", root)
+        .envs(environment.iter().copied())
+        .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{output:?}"
+    );
+}
+
+fn isolated_project_root() -> Option<PathBuf> {
+    std::env::var_os("AGENTLAW_TEST_PROJECT_ROOT").map(PathBuf::from)
+}
+
+fn assert_git_unavailable() {
+    let error = std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+}
+
+// WT-31
+#[test]
+fn fr_03_7_direct_discovery_does_not_require_git() {
+    if let Some(root) = isolated_project_root() {
+        assert_git_unavailable();
+        let folder = project_folder(&root, "project");
+        let mut requests = ProjectRequests::open(&root, "memory store");
+        let project = requests.create(&folder, "Application");
+        for _ in 0..2 {
+            assert_connection(&requests.discover(&folder).unwrap(), &folder, &project);
+        }
+    } else {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = project_folder(dir.path(), "empty path");
+        in_project_test_process(
+            "fr_03_7_direct_discovery_does_not_require_git",
+            dir.path(),
+            &[("PATH", &empty)],
+        );
+    }
+}
+
+// WT-32
+#[test]
+fn fr_03_7_missing_git_for_registered_worktree_reports_location_error_without_writing() {
+    if let Some(root) = isolated_project_root() {
+        assert_git_unavailable();
+        let main = root.join("main project");
+        let linked = root.join("linked work");
+        let mut requests = ProjectRequests::open(&root, "memory store");
+        requests.create(&main, "Application");
+        let before = requests.state();
+        let error = requests.discover(&linked).unwrap_err();
+        assert_location_error(&error, "git");
+        assert_eq!(requests.state(), before);
+    } else {
+        let trees = LinkedProject::new();
+        let empty = project_folder(trees.dir.path(), "empty path");
+        in_project_test_process(
+            "fr_03_7_missing_git_for_registered_worktree_reports_location_error_without_writing",
+            trees.dir.path(),
+            &[("PATH", &empty)],
+        );
+    }
+}
+
+// WT-33
+#[test]
+fn fr_03_7_moving_main_worktree_leaves_linked_lookup_unavailable() {
+    let trees = LinkedProject::new();
+    let mut requests = trees.requests();
+    requests.create(&trees.main, "Main project");
+    let moved = trees.dir.path().join("moved project");
+    std::fs::rename(&trees.main, &moved).unwrap();
+    assert!(moved.join(".git/worktrees").is_dir());
+    assert!(!trees.main.try_exists().unwrap());
+    let before = requests.state();
+    let error = requests.discover(&trees.linked).unwrap_err();
+    assert_eq!(error.code, "project_location_unavailable");
+    assert_eq!(requests.state(), before);
+}
+
+// WT-34
+#[cfg(unix)]
+#[test]
+fn fr_03_7_cancelling_worktree_lookup_reaps_git_child_without_writing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(root) = isolated_project_root() {
+        let mut requests = ProjectRequests::open(&root, "memory store");
+        requests.create(&root.join("main project"), "Application");
+        let before = requests.state();
+        let marker = root.join("git.pid");
+        let control = RequestControl::default();
+        let request = parse_request(
+            &json!({"action":"connect_project_memory","intent":"discover",
+            "project_path":root.join("linked work")})
+            .to_string(),
+        )
+        .unwrap();
+        let mut worker_runtime = Fixture(requests.runtime.0.clone());
+        let worker_control = control.clone();
+        let worker =
+            std::thread::spawn(move || worker_runtime.call_with_control(request, worker_control));
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(contents) = std::fs::read_to_string(&marker) {
+                if let Ok(pid) = contents.trim().parse::<u32>() {
+                    break Some(pid);
+                }
+            }
+            if worker.is_finished() || std::time::Instant::now() >= until {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        control
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        let outcome = worker.join().unwrap();
+        let pid = pid
+            .expect("Git lookup must start before cancellation")
+            .to_string();
+        let liveness = std::process::Command::new("/bin/kill")
+            .args(["-0", &pid])
+            .output()
+            .unwrap();
+        assert!(
+            !liveness.status.success(),
+            "Git lookup process {pid} still exists"
+        );
+        assert_eq!(outcome.unwrap_err().code, "cancelled");
+        assert_eq!(requests.state(), before);
+    } else {
+        let trees = LinkedProject::new();
+        let bin = project_folder(trees.dir.path(), "fixture bin");
+        let git = bin.join("git");
+        std::fs::write(&git, "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$AGENTLAW_TEST_PROJECT_ROOT/git.pid\"\nexec /bin/sleep 15\n").unwrap();
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o700)).unwrap();
+        in_project_test_process(
+            "fr_03_7_cancelling_worktree_lookup_reaps_git_child_without_writing",
+            trees.dir.path(),
+            &[("PATH", &bin)],
+        );
+    }
+}
+
+// WT-35
+#[test]
+fn fr_03_7_concurrent_create_for_two_spellings_completes_one_project_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    let folder = project_folder(dir.path(), "project");
+    let paths = [folder.clone(), folder.join(".")];
+    let barrier = std::sync::Barrier::new(2);
+    let connections = std::thread::scope(|scope| {
+        let start = |path: PathBuf| {
+            let mut worker = ProjectRequests {
+                runtime: Fixture(requests.runtime.0.clone()),
+            };
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                worker.create(&path, "Application")
+            })
+        };
+        let first = start(paths[0].clone());
+        let second = start(paths[1].clone());
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    assert_eq!(connections[0], connections[1]);
+    let catalog = requests.catalog();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0]["project_id"], connections[0]);
+    let db = requests.database();
+    let (total, done): (i64, i64) = db
+        .query_row(
+            "SELECT count(*), coalesce(sum(done), 0) FROM project_creations",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((total, done), (1, 1));
+    assert_connection(
+        &requests.discover(&folder).unwrap(),
+        &folder,
+        &connections[0],
+    );
+}
+
+// WT-37
+#[cfg(unix)]
+#[test]
+fn fr_03_7_access_denied_for_project_folder_reports_recovery_without_binding() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let parent = project_folder(dir.path(), "permission boundary");
+    let folder = project_folder(&parent, "project");
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    let before = requests.state();
+    let original = std::fs::metadata(&parent).unwrap().permissions();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let os_result = std::fs::metadata(&folder);
+    let outcome = requests.discover(&folder);
+    std::fs::set_permissions(&parent, original).unwrap();
+    match os_result {
+        Ok(_) => {
+            eprintln!("WT-37 requires an account for which mode 000 denies directory traversal");
+            return;
+        }
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
+    }
+    assert_location_error(&outcome.unwrap_err(), "access");
+    assert_eq!(requests.state(), before);
+}
+
+// WT-38
+#[test]
+fn fr_03_7_relative_project_folder_returns_tool_domain_error_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    let before = requests.state();
+    let error = requests
+        .remember(
+            Some(Path::new("relative/project")),
+            json!({
+                "what_to_remember":"Review changes before publication.", "applies_to":["project"]
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "project_location_required");
+    assert_eq!(requests.state(), before);
+}
+
+// WT-39
+#[test]
+fn fr_03_7_recovering_two_legacy_creation_operations_preserves_both_project_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = project_folder(dir.path(), "project");
+    let alias = folder.join(".");
+    let requests = ProjectRequests::open(dir.path(), "memory store");
+    let identity = &requests.runtime.0.service.identity;
+    let root = identity.root.clone();
+    let local = identity.local.clone();
+    let binding = identity.binding_id.clone();
+    drop(requests);
+
+    // A previous client treated these paths as two folders. Both catalog decisions
+    // were published before the client could write their local associations.
+    let source = Store::open_with_coordination(
+        &root,
+        local.join("canonical"),
+        &local.join("source-coordination"),
+    )
+    .unwrap();
+    let db = rusqlite::Connection::open(local.join("control.sqlite")).unwrap();
+    let operations: Vec<_> = [(&folder, "First project"), (&alias, "Second project")].into_iter().map(|(path, name)| {
+        let project = id();
+        let operation = id();
+        let catalog_record = json!({"project_id":project,"name":name,"description":null,
+            "aliases":[],"repository_observations":[],"catalog_revision":id()});
+        db.execute("INSERT INTO project_creations(binding,path,project,operation,payload) VALUES(?1,?2,?3,?4,?5)",
+            (&binding, path.to_str().unwrap(), &project, &operation, catalog_record.to_string())).unwrap();
+        source.publish_catalog(&operation, &project, catalog_record).unwrap();
+        (project, operation)
+    }).collect();
+    drop(source);
+    drop(db);
+
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    let db = requests.database();
+    let mut statement = db
+        .prepare("SELECT project,operation,done FROM project_creations")
+        .unwrap();
+    let actual = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()
+        .unwrap();
+    let expected = operations
+        .iter()
+        .map(|(project, operation)| (project.clone(), operation.clone(), 1))
+        .collect();
+    assert_eq!(actual, expected);
+    let catalog = requests.catalog();
+    assert_eq!(catalog.len(), 2);
+    for (project, _) in &operations {
+        assert!(catalog.iter().any(|entry| entry["project_id"] == *project));
+    }
+    let error = requests.discover(&folder).unwrap_err();
+    assert_eq!(error.code, "project_association_conflict");
+}
+
+// WT-40
+#[test]
+fn fr_03_7_existing_file_is_rejected_as_project_folder_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.txt");
+    std::fs::write(&path, "A regular file").unwrap();
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    let before = requests.state();
+    let error = requests
+        .connect(&path, "create", json!({"project_name":"Application"}))
+        .unwrap_err();
+    assert_eq!(error.code, "project_location_required");
+    assert_eq!(requests.state(), before);
+}
+
+// WT-41
+#[test]
+fn fr_03_7_inherited_project_connections_and_rules_are_store_specific() {
+    let trees = LinkedProject::new();
+    let mut a = ProjectRequests::open(trees.dir.path(), "store alpha");
+    let alpha = a.create(&trees.main, "Project Alpha");
+    let alpha_body = "Use the alpha release checklist.";
+    let alpha_rule = a.rule(Some(&trees.main), "project", alpha_body);
+    let before = a.state();
+    assert_connection(&a.discover(&trees.linked).unwrap(), &trees.linked, &alpha);
+    assert_project_rule(&a.recall(&trees.linked), &alpha, &alpha_rule, alpha_body);
+    drop(a);
+
+    let mut b = ProjectRequests::open(trees.dir.path(), "store beta");
+    let beta = b.create(&trees.main, "Project Beta");
+    let beta_body = "Run the beta deployment smoke tests.";
+    let beta_rule = b.rule(Some(&trees.main), "project", beta_body);
+    assert_ne!(alpha, beta);
+    assert_connection(&b.discover(&trees.linked).unwrap(), &trees.linked, &beta);
+    assert_project_rule(&b.recall(&trees.linked), &beta, &beta_rule, beta_body);
+    drop(b);
+
+    let mut a = ProjectRequests::open(trees.dir.path(), "store alpha");
+    assert_connection(&a.discover(&trees.linked).unwrap(), &trees.linked, &alpha);
+    assert_project_rule(&a.recall(&trees.linked), &alpha, &alpha_rule, alpha_body);
+    assert_eq!(a.state(), before);
+}
+
+// WT-42
+#[test]
+fn fr_03_7_select_existing_project_for_unbound_ordinary_folder_without_git() {
+    if let Some(root) = isolated_project_root() {
+        assert_git_unavailable();
+        let original = project_folder(&root, "original");
+        let folder = project_folder(&root, "ordinary folder");
+        let mut requests = ProjectRequests::open(&root, "memory store");
+        let project = requests.create(&original, "Application");
+        let result = requests
+            .connect(&folder, "connect", json!({"project_id":project}))
+            .unwrap();
+        assert_connection(&result, &folder, &project);
+        assert_connection(&requests.discover(&folder).unwrap(), &folder, &project);
+    } else {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = project_folder(dir.path(), "empty path");
+        in_project_test_process(
+            "fr_03_7_select_existing_project_for_unbound_ordinary_folder_without_git",
+            dir.path(),
+            &[("PATH", &empty)],
+        );
+    }
+}
+
+// WT-43
+#[test]
+fn fr_03_7_inherited_association_conflict_reports_main_worktree_path() {
+    let trees = LinkedProject::new();
+    let mut requests = trees.requests();
+    legacy_alias_conflict(&mut requests, &trees.main, trees.dir.path());
+    let before = requests.state();
+    let error = requests.discover(&trees.linked).unwrap_err();
+    assert_eq!(error.code, "project_association_conflict");
+    assert!(!error.retryable);
+    // The contract identifies the directory, regardless of its path spelling.
+    let folder_name = trees.main.file_name().unwrap().to_str().unwrap();
+    let end = error
+        .message
+        .rfind(folder_name)
+        .unwrap_or_else(|| panic!("The conflict should name the main worktree: {error}"))
+        + folder_name.len();
+    let reported = error.message[..end]
+        .char_indices()
+        .map(|(start, _)| Path::new(&error.message[start..end]))
+        .find(|path| path.is_absolute())
+        .unwrap_or_else(|| panic!("The conflict should report an absolute path: {error}"));
+    assert_eq!(
+        std::fs::canonicalize(reported).unwrap_or_else(|cause| panic!("{error}: {cause}")),
+        std::fs::canonicalize(&trees.main).unwrap(),
+        "{error}"
+    );
+    assert_eq!(requests.state(), before);
+}
+
+// WT-44
+#[test]
+fn fr_03_7_unregistered_same_named_copy_ignores_inherited_git_environment() {
+    if let Some(root) = isolated_project_root() {
+        let mut requests = ProjectRequests::open(&root, "memory store");
+        requests.create(&root.join("main project"), "Application");
+        assert_unconnected(&mut requests, &root.join("copies").join("linked work"));
+    } else {
+        let trees = LinkedProject::new();
+        unregistered_copy(&trees);
+        let admin = fixture_git(&trees.linked, ["rev-parse", "--absolute-git-dir"]);
+        let git_dir = Path::new(admin.trim_end());
+        in_project_test_process(
+            "fr_03_7_unregistered_same_named_copy_ignores_inherited_git_environment",
+            trees.dir.path(),
+            &[("GIT_DIR", git_dir), ("GIT_WORK_TREE", &trees.linked)],
+        );
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct DirectoryListingDenial<'a> {
+    folder: &'a Path,
+    #[cfg(unix)]
+    permissions: std::fs::Permissions,
+    #[cfg(windows)]
+    principal: String,
+}
+
+#[cfg(any(unix, windows))]
+impl<'a> DirectoryListingDenial<'a> {
+    fn apply(folder: &'a Path) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::metadata(folder).unwrap().permissions();
+            std::fs::set_permissions(
+                folder,
+                std::fs::Permissions::from_mode(permissions.mode() & !0o444),
+            )
+            .unwrap();
+            Self {
+                folder,
+                permissions,
+            }
+        }
+        #[cfg(windows)]
+        {
+            let identity = std::process::Command::new("whoami")
+                .args(["/user", "/fo", "csv", "/nh"])
+                .output()
+                .unwrap();
+            assert!(identity.status.success(), "{identity:?}");
+            let principal = String::from_utf8_lossy(&identity.stdout);
+            let sid = principal
+                .trim()
+                .rsplit(',')
+                .next()
+                .unwrap()
+                .trim_matches('"');
+            assert!(sid.starts_with("S-1-"), "{principal}");
+            let principal = format!("*{sid}");
+            let change = std::process::Command::new("icacls")
+                .arg(folder)
+                .args(["/deny", &format!("{principal}:(RD)")])
+                .output()
+                .unwrap();
+            assert!(change.status.success(), "{change:?}");
+            Self { folder, principal }
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+impl Drop for DirectoryListingDenial<'_> {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        std::fs::set_permissions(self.folder, self.permissions.clone()).unwrap();
+        #[cfg(windows)]
+        {
+            let change = std::process::Command::new("icacls")
+                .arg(self.folder)
+                .args(["/remove:d", &self.principal])
+                .output()
+                .unwrap();
+            assert!(change.status.success(), "{change:?}");
+        }
+    }
+}
+
+// WT-45
+#[cfg(any(unix, windows))]
+#[test]
+fn fr_03_7_access_denied_uses_exact_legacy_association() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    let project = requests.create(&project_folder(dir.path(), "first"), "First project");
+    let other = requests.create(&project_folder(dir.path(), "second"), "Second project");
+    let folder = project_folder(dir.path(), "restricted project");
+    requests.add_legacy_association(&folder, &project);
+    requests.add_legacy_association(&folder.join("."), &other);
+    let before = requests.state();
+    let result = {
+        let _denial = DirectoryListingDenial::apply(&folder);
+        match std::fs::read_dir(&folder) {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
+            #[cfg(unix)]
+            Ok(_) => {
+                eprintln!("WT-45 requires an account that cannot bypass directory permissions");
+                return;
+            }
+            #[cfg(windows)]
+            Ok(_) => panic!("The test ACL should deny listing the project directory"),
+        }
+        requests.discover(&folder)
+    };
+    assert!(
+        std::fs::read_dir(&folder).is_ok(),
+        "Listing permission should be restored"
+    );
+    assert_connection(&result.unwrap(), &folder, &project);
+    assert_eq!(requests.state(), before);
+}
+
+fn project_git_shim(root: &Path) -> (PathBuf, PathBuf) {
+    let path = std::env::var_os("PATH").unwrap();
+    let executable = if cfg!(windows) { "git.exe" } else { "git" };
+    let real_git = std::env::split_paths(&path)
+        .map(|directory| directory.join(executable))
+        .find(|candidate| candidate.is_file())
+        .expect("A real Git executable is required to build the worktree fixture");
+    let bin = project_folder(root, "fixture bin");
+    let source = bin.join("git_shim.rs");
+    std::fs::write(&source, r#"
+use std::{env, ffi::OsString, fs, io::Write, path::PathBuf, process::Command, thread, time::{Duration, Instant}};
+
+fn main() {
+    let args: Vec<OsString> = env::args_os().skip(1).collect();
+    let listing = args.windows(2).any(|args| args[0] == "worktree" && args[1] == "list");
+    let root = PathBuf::from(env::var_os("AGENTLAW_TEST_PROJECT_ROOT").unwrap());
+    if env::var_os("AGENTLAW_TEST_OLD_GIT").is_some() {
+        if args.iter().any(|arg| arg == "--version") {
+            println!("git version 2.34.1");
+            return;
+        }
+        if listing && args.iter().any(|arg| arg == "-z") {
+            eprintln!("error: unknown switch \x60z'");
+            eprintln!("usage: git worktree list [-v | --porcelain]");
+            std::process::exit(129);
+        }
+    }
+
+    let output = Command::new(env::var_os("AGENTLAW_TEST_REAL_GIT").unwrap())
+        .args(&args).output().unwrap();
+    if listing && output.status.success() && env::var_os("AGENTLAW_TEST_GATE_GIT").is_some() {
+        let cwd = args.windows(2).find(|pair| pair[0] == "-C")
+            .map(|pair| PathBuf::from(&pair[1]))
+            .unwrap_or_else(|| env::current_dir().unwrap());
+        // Pause the main worktree's lookup after the request has read direct associations.
+        if fs::canonicalize(cwd).unwrap() == fs::canonicalize(root.join("main project")).unwrap() {
+            if let Some(attempt) = (1..=3).find(|i| !root.join(format!("ready-{i}")).exists()) {
+                fs::write(root.join(format!("ready-{attempt}")), "").unwrap();
+                let release = root.join(format!("continue-{attempt}"));
+                let deadline = Instant::now() + Duration::from_secs(12);
+                while !release.exists() {
+                    assert!(Instant::now() < deadline, "Timed out waiting for the concurrent connection");
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+    std::io::stdout().write_all(&output.stdout).unwrap();
+    std::io::stderr().write_all(&output.stderr).unwrap();
+    std::process::exit(output.status.code().unwrap_or(1));
+}
+"#).unwrap();
+    let compiler = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let result = std::process::Command::new(compiler)
+        .args(["--crate-name", "git_shim", "--edition", "2021"])
+        .arg(&source)
+        .arg("-o")
+        .arg(bin.join(executable))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let shim_path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
+    (PathBuf::from(shim_path), real_git)
+}
+
+// WT-46
+#[test]
+fn fr_03_7_repeated_association_changes_return_retryable_connect_error() {
+    let Some(root) = isolated_project_root() else {
+        let trees = LinkedProject::new();
+        let (path, real_git) = project_git_shim(trees.dir.path());
+        in_project_test_process(
+            "fr_03_7_repeated_association_changes_return_retryable_connect_error",
+            trees.dir.path(),
+            &[
+                ("PATH", &path),
+                ("AGENTLAW_TEST_REAL_GIT", &real_git),
+                ("AGENTLAW_TEST_GATE_GIT", Path::new("1")),
+            ],
+        );
+        return;
+    };
+
+    let mut requests = ProjectRequests::open(&root, "memory store");
+    let project = requests.create(
+        &project_folder(&root, "previously connected"),
+        "Existing project",
+    );
+    let catalog = requests.catalog();
+    let before = requests.associations();
+    let count_creations = || {
+        requests
+            .database()
+            .query_row("SELECT count(*) FROM project_creations", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let creation_count = count_creations();
+    let mut worker_requests = ProjectRequests {
+        runtime: Fixture(requests.runtime.0.clone()),
+    };
+    let target = root.join("linked work");
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            worker_requests.connect(
+                &target,
+                "create",
+                json!({"project_name":"Concurrent project"}),
+            )
+        });
+        let mut concurrent = ProjectRequests {
+            runtime: Fixture(requests.runtime.0.clone()),
+        };
+        let mut connected_folders = Vec::new();
+        for attempt in 1..=3 {
+            let ready = root.join(format!("ready-{attempt}"));
+            let until = std::time::Instant::now() + Duration::from_secs(8);
+            while !ready.exists() {
+                assert!(
+                    !worker.is_finished(),
+                    "Create completed before concurrent connection {attempt}"
+                );
+                assert!(
+                    std::time::Instant::now() < until,
+                    "Create did not reach preparation {attempt}"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let folder = project_folder(&root, &format!("parallel folder {attempt}"));
+            let response = concurrent
+                .connect(&folder, "connect", json!({"project_id":project}))
+                .unwrap();
+            assert_connection(&response, &folder, &project);
+            connected_folders.push(folder);
+            std::fs::write(root.join(format!("continue-{attempt}")), "").unwrap();
+        }
+
+        let error = worker.join().unwrap().unwrap_err();
+        assert_eq!(error.code, "project_associations_changed", "{error}");
+        assert!(error.retryable, "{error:?}");
+        assert_eq!(
+            error.next_action.as_deref(),
+            Some("Repeat the original project connection request.")
+        );
+        assert_eq!(requests.catalog(), catalog);
+        assert_eq!(count_creations(), creation_count);
+        let after = requests.associations();
+        assert_eq!(after.len(), before.len() + connected_folders.len());
+        assert!(before.iter().all(|row| after.contains(row)));
+        for folder in connected_folders {
+            assert_connection(&concurrent.discover(&folder).unwrap(), &folder, &project);
+        }
+    });
+}
+
+// WT-47
+#[test]
+fn fr_03_7_older_git_returns_candidates_for_linked_worktree() {
+    let Some(root) = isolated_project_root() else {
+        let trees = LinkedProject::new();
+        let (path, real_git) = project_git_shim(trees.dir.path());
+        in_project_test_process(
+            "fr_03_7_older_git_returns_candidates_for_linked_worktree",
+            trees.dir.path(),
+            &[
+                ("PATH", &path),
+                ("AGENTLAW_TEST_REAL_GIT", &real_git),
+                ("AGENTLAW_TEST_OLD_GIT", Path::new("1")),
+            ],
+        );
+        return;
+    };
+    let mut requests = ProjectRequests::open(&root, "memory store");
+    let name = "Registered main project";
+    let project = requests.create(&root.join("main project"), name);
+    let before = requests.state();
+    let outcome = requests
+        .connect(
+            &root.join("linked work"),
+            "discover",
+            json!({"clues":{"name":name}}),
+        )
+        .unwrap();
+    assert_eq!(outcome["code"], "project_connection_required", "{outcome}");
+    assert!(outcome.get("project_connection").is_none(), "{outcome}");
+    let candidates = outcome["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{outcome}");
+    assert_eq!(candidates[0]["project_id"], project);
+    assert_eq!(requests.state(), before);
+}
+
+// WT-49
+#[cfg(any(unix, windows))]
+#[test]
+fn fr_03_7_access_denied_uses_canonical_association_for_submitted_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut requests = ProjectRequests::open(dir.path(), "memory store");
+    let folder = project_folder(dir.path(), "restricted project");
+    let canonical = std::fs::canonicalize(&folder).unwrap();
+    let mut submitted = folder.clone().into_os_string();
+    submitted.push(std::path::MAIN_SEPARATOR_STR);
+    let submitted = PathBuf::from(submitted);
+    assert_ne!(submitted.as_os_str(), canonical.as_os_str());
+
+    let project = requests.create(&submitted, "Application");
+    let before = requests.associations();
+    let [(stored_path, stored_project)] = before.as_slice() else {
+        panic!("Expected a single association, got {before:?}");
+    };
+    let stored_key = stored_path.as_str();
+    let canonical_key = canonical.to_str().unwrap();
+    assert_eq!(stored_project, project.as_str().unwrap());
+    assert_ne!(stored_key, submitted.to_str().unwrap());
+    // Both Windows spellings can name a canonical path on the local drive.
+    #[cfg(windows)]
+    let (stored_key, canonical_key) = (
+        stored_key.strip_prefix(r"\\?\").unwrap_or(stored_key),
+        canonical_key.strip_prefix(r"\\?\").unwrap_or(canonical_key),
+    );
+    assert_eq!(stored_key, canonical_key);
+    let other_folder = project_folder(dir.path(), "other project");
+    let selected = requests.create(&other_folder, "Other project");
+    assert_ne!(project, selected);
+    let before_reconnect = requests.associations();
+    assert_eq!(before_reconnect.len(), 2);
+    assert!(before_reconnect.contains(&(stored_path.clone(), stored_project.clone())));
+
+    {
+        let _denial = DirectoryListingDenial::apply(&folder);
+        match std::fs::read_dir(&folder) {
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
+            Ok(_) => {
+                eprintln!("WT-49 requires an account for which directory listing can be denied");
+                return;
+            }
+        }
+        match std::fs::canonicalize(&submitted) {
+            Ok(path) => assert_eq!(path, canonical),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                eprintln!("WT-49 requires path canonicalization to succeed when listing is denied");
+                return;
+            }
+            Err(error) => panic!("Cannot canonicalize the submitted directory: {error}"),
+        }
+        assert_connection(
+            &requests.discover(&submitted).unwrap(),
+            &submitted,
+            &project,
+        );
+        assert_eq!(requests.associations(), before_reconnect);
+        let reconnected = requests
+            .connect(&submitted, "connect", json!({"project_id":selected}))
+            .unwrap();
+        assert_connection(&reconnected, &submitted, &selected);
+    }
+    assert!(
+        std::fs::read_dir(&folder).is_ok(),
+        "Listing permission should be restored"
+    );
+    for path in [&submitted, &canonical] {
+        assert_connection(&requests.discover(path).unwrap(), path, &selected);
+    }
+    let mut expected = before_reconnect;
+    expected
+        .iter_mut()
+        .find(|row| row.0 == *stored_path)
+        .unwrap()
+        .1 = selected.as_str().unwrap().to_owned();
+    assert_eq!(requests.associations(), expected);
+}

@@ -1,7 +1,11 @@
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -352,6 +356,153 @@ class ReleaseTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     release.publish()
                 publish.assert_not_called()
+
+    def test_nfr_08_rel_03_publish_preserves_source_bytes_and_hashes(self):
+        env = {"GITHUB_REPOSITORY": REPOSITORY, "GITHUB_REF": "refs/heads/main", "RELEASE_COMMIT": MERGE}
+        fake_git, fake_listing, fake_api, _ = self.publication_fixture()
+        prefix = f"repos/{REPOSITORY}"
+        artifacts = fake_listing(f"{prefix}/actions/runs/20/artifacts", "artifacts")
+        downloads = {}
+        sources = {
+            "install.sh": b"#!/bin/sh\r\n# \xec\x9d\x91\r\n",
+            "install.ps1": b"\xef\xbb\xbf# \xeb\x8b\xb5\r\n",
+        }
+        release_notes = b"# Release\r\n\r\n\xec\x9d\x91\xeb\x8b\xb5\r\n"
+        candidate_hashes = []
+        for target, artifact in zip(release.TARGETS, artifacts, strict=True):
+            name = release.archive_name(target)
+            payload = target.encode("ascii") + b"\r\n\x00\xff"
+            sources[name] = payload
+            payload_hash = hashlib.sha256(payload).hexdigest()
+            candidate = {**expected_fixture(), "target": target, "archive": name,
+                         "tested_commit": MERGE, "base_sha": BASE, "bytes": len(payload),
+                         "sha256": payload_hash}
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as archive:
+                archive.writestr("candidate.json", json.dumps(candidate).encode("utf-8"))
+                archive.writestr(name, payload)
+            download = buffer.getvalue()
+            digest = "sha256:" + hashlib.sha256(download).hexdigest()
+            artifact.update(digest=digest, size_in_bytes=len(download))
+            downloads[f"{prefix}/actions/artifacts/{artifact['id']}/zip"] = download
+            candidate_hashes.append((target, digest, payload_hash))
+
+        def fetch(*args):
+            if args[:2] == ("gh", "api"):
+                return downloads[args[2]]
+            self.assertEqual(args[:2], ("git", "show"))
+            commit, name = args[2].split(":", 1)
+            self.assertEqual(commit, MERGE)
+            if name == "docs/release-notes.md":
+                return release_notes
+            self.assertIn(name, ("install.sh", "install.ps1"))
+            return sources[name]
+
+        def check_publication(repository, commit, version, files, notes):
+            self.assertEqual(commit, MERGE)
+            self.assertEqual(len(sources), 6)
+            self.assertEqual(set(files), {*sources, "release-provenance.json", "SHA256SUMS"})
+            actual = {name: path.read_bytes() for name, path in files.items()}
+            for name, source in sources.items():
+                self.assertEqual(actual[name], source, name)
+            self.assertEqual(notes.read_bytes(), release_notes)
+            proof = json.loads(actual["release-provenance.json"].decode("utf-8"))
+            self.assertEqual(proof["merged_commit"], MERGE)
+            self.assertCountEqual(
+                [(item["target"], item["digest"], item["sha256"]) for item in proof["artifacts"]],
+                candidate_hashes,
+            )
+            checksums = actual.pop("SHA256SUMS").decode("utf-8").splitlines()
+            self.assertCountEqual(checksums, [f"{hashlib.sha256(data).hexdigest()}  {name}"
+                                             for name, data in actual.items()])
+
+        with patch.dict(os.environ, env), patch.object(release, "git", side_effect=fake_git), \
+                patch.object(release, "listing", side_effect=fake_listing), \
+                patch.object(release, "api", side_effect=fake_api), \
+                patch.object(release, "command", side_effect=fetch), \
+                patch.object(release, "publish_files", side_effect=check_publication) as publish:
+            release.publish()
+            publish.assert_called_once()
+
+
+class CandidateManifestTests(unittest.TestCase):
+    target = "x86_64-pc-windows-msvc"
+    version_file = b'[workspace.package]\nversion = "0.4.1"\n'
+
+    @classmethod
+    def setUpClass(cls):
+        cls.script = Path(release.__file__).resolve()
+        repo = cls.script.parents[2]
+        cls.git_dir = subprocess.check_output(
+            ["git", "rev-parse", "--absolute-git-dir"], cwd=repo, encoding="utf-8",
+        ).strip()
+        cls.commit, cls.tree = subprocess.check_output(
+            ["git", "log", "-1", "--format=%H%n%T"], cwd=repo, encoding="ascii",
+        ).splitlines()
+        cls.python = [sys.executable, "-X", "utf8=0", "-B"]
+        cls.env = {**os.environ, "LC_ALL": "C", "PYTHONCOERCECLOCALE": "0", "PYTHONIOENCODING": "utf-8"}
+        cls.encoding = subprocess.check_output(
+            [*cls.python, "-c", "import codecs, locale; print(codecs.lookup(locale.getencoding()).name)"],
+            env=cls.env, encoding="ascii",
+        ).strip()
+
+    def require_non_utf8_locale(self):
+        if self.encoding == "utf-8":
+            self.skipTest("Python's default file encoding is UTF-8 with UTF-8 mode disabled")
+
+    def event(self, body=""):
+        return json.dumps({"pull_request": {"number": 3, "head": {"sha": HEAD},
+                                            "base": {"sha": BASE}, "body": body}},
+                          ensure_ascii=False).encode("utf-8")
+
+    def run_manifest(self, event, version_file):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        event_path = directory / "event.json"
+        event_path.write_bytes(event)
+        (directory / "Cargo.toml").write_bytes(version_file)
+        archive = directory / f"agentlaw-{self.target}.zip"
+        with zipfile.ZipFile(archive, "w") as bundle:
+            bundle.writestr("LICENSE", b"Agentlaw license\n")
+        original = archive.read_bytes()
+        env = {**self.env, "GIT_DIR": self.git_dir, "GIT_WORK_TREE": str(directory),
+               "GITHUB_EVENT_PATH": str(event_path), "GITHUB_EVENT_NAME": "pull_request",
+               "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_RUN_ID": "20", "GITHUB_RUN_ATTEMPT": "2",
+               "GITHUB_SHA": self.commit}
+        result = subprocess.run([*self.python, str(self.script), "manifest", "--target", self.target,
+                                 "--directory", str(directory)], cwd=directory, env=env,
+                                capture_output=True, encoding="utf-8", errors="replace", timeout=30)
+        return result, directory / "candidate.json", archive, original
+
+    def test_nfr_08_rel_01_manifest_accepts_utf8_pr_body(self):
+        self.require_non_utf8_locale()
+        result, manifest, archive, _ = self.run_manifest(self.event("응답"), self.version_file)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        value = json.loads(manifest.read_text(encoding="utf-8"))
+        data = archive.read_bytes()
+        expected = {"pull_request": 3, "head_sha": HEAD, "base_sha": BASE,
+                    "tested_commit": self.commit, "tree": self.tree, "version": "0.4.1", "target": self.target,
+                    "archive": archive.name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        self.assertEqual({key: value[key] for key in expected}, expected)
+
+    def test_nfr_08_rel_02_manifest_reads_utf8_workspace_toml(self):
+        self.require_non_utf8_locale()
+        result, manifest, _, _ = self.run_manifest(self.event(), "# 응답\n".encode("utf-8") + self.version_file)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(manifest.read_text(encoding="utf-8"))["version"], "0.4.1")
+
+    def test_nfr_08_rel_04_malformed_event_leaves_archive_without_manifest(self):
+        result, manifest, archive, original = self.run_manifest(b'{"pull_request":', self.version_file)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("JSONDecodeError", result.stderr)
+        self.assertFalse(manifest.exists())
+        self.assertEqual(archive.read_bytes(), original)
+
+    def test_nfr_08_rel_05_invalid_utf8_toml_leaves_archive_without_manifest(self):
+        result, manifest, archive, original = self.run_manifest(self.event(), b"# \xc2A\n" + self.version_file)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertIn("UnicodeDecodeError", result.stderr)
+        self.assertFalse(manifest.exists())
+        self.assertEqual(archive.read_bytes(), original)
 
 
 if __name__ == "__main__":

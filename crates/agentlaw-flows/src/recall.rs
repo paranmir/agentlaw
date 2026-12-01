@@ -43,7 +43,23 @@ pub fn work_target_matches(
     let s = relative_path(&stored.path)?;
     let r = relative_path(&requested.path)?;
     Ok(stored.project_id == project_id
-        && (s == r || requested.kind == TargetKind::Directory && s.starts_with(&(r + "/"))))
+        && target_path_matches(&r, &requested.kind, &s, &stored.kind))
+}
+
+pub(crate) fn target_path_matches(
+    requested: &str,
+    requested_kind: &TargetKind,
+    stored: &str,
+    stored_kind: &TargetKind,
+) -> bool {
+    stored == requested
+        || (*requested_kind == TargetKind::Directory && path_is_below(stored, requested))
+        || (*stored_kind == TargetKind::Directory && path_is_below(requested, stored))
+}
+
+fn path_is_below(path: &str, directory: &str) -> bool {
+    path.strip_prefix(directory)
+        .is_some_and(|tail| tail.starts_with('/'))
 }
 /// Assemble using an owned, single-fence snapshot. Required closure is exact and
 /// independent of discovery limits. No byte truncation or invented continuation.

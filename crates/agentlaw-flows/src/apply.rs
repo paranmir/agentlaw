@@ -1,6 +1,8 @@
 //! Publishing retained work and recording its results.
-use crate::control::{record_prefix_outcome, PrefixTerminalOutcome};
-use crate::prepare::{ConnectPlanKind, PendingExpectation, Prepared};
+use crate::control::{
+    record_prefix_outcome, PrefixTerminalOutcome, ProjectCreation, ProjectLookup,
+};
+use crate::prepare::{ConnectPlanKind, NewProject, PendingExpectation, Prepared};
 use crate::store::*;
 use crate::*;
 use agentlaw_storage::UnitState;
@@ -105,42 +107,17 @@ pub fn apply(ctx: &mut LaneCtx<'_>, prepared: Prepared) -> Result<Applied> {
         Prepared::Connect(plan) => {
             let response = match plan.kind {
                 ConnectPlanKind::Discovered(response) => response,
-                ConnectPlanKind::Select { path, project_id } => connected(ctx, &path, &project_id)?,
-                ConnectPlanKind::Create { path, saga } => {
-                    if saga.path != path {
-                        return Err(DomainError::new(
-                            "invalid_input",
-                            "Project saga path does not match.",
-                        ));
-                    }
+                ConnectPlanKind::Select { path, project_id } => {
                     crate::context::absolute_project_path(&path)?;
-                    let associated: Option<String> = sql(ctx
-                        .control
-                        .connection
-                        .query_row(
-                            "SELECT project FROM associations WHERE binding=?1 AND path=?2",
-                            params![ctx.identity.binding_id, path],
-                            |row| row.get(0),
-                        )
-                        .optional())?;
-                    if let Some(id) = associated {
-                        return Ok(Applied::Connected {
-                            response: connected(ctx, &path, &id)?,
-                            follow_up: plan.follow_up,
-                        });
-                    }
-                    let _ = saga.resume;
-                    let connection = create_and_bind_parts(
-                        ctx.source,
-                        &ctx.control.connection,
-                        &ctx.identity.binding_id,
-                        &path,
-                        &saga.project_id,
-                        &saga.operation_id.to_string(),
-                        &saga.payload,
-                    )?;
-                    connection_response(connection)
+                    select_project(ctx, &ProjectLookup::exact(&path), &project_id)?
                 }
+                ConnectPlanKind::SelectFolder { lookup, project_id } => {
+                    select_project(ctx, &lookup, &project_id)?
+                }
+                ConnectPlanKind::Create {
+                    lookup,
+                    new_project,
+                } => create_project(ctx, &lookup, new_project)?,
             };
             Ok(Applied::Connected {
                 response,
@@ -150,35 +127,25 @@ pub fn apply(ctx: &mut LaneCtx<'_>, prepared: Prepared) -> Result<Applied> {
     }
 }
 
-fn connected(ctx: &mut LaneCtx<'_>, path: &str, id: &str) -> Result<ConnectResponse> {
-    Ok(connection_response(bind_parts(
-        ctx.source,
-        &ctx.control.connection,
-        &ctx.identity.binding_id,
-        path,
-        id,
-    )?))
-}
-
-fn connection_response(connection: ProjectConnection) -> ConnectResponse {
+fn connection_response(path: &str, project: &str) -> ConnectResponse {
     ConnectResponse {
         code: None,
-        project_connection: Some(connection),
+        project_connection: Some(ProjectConnection {
+            project_id: project.to_owned(),
+            project_path: path.to_owned(),
+        }),
         candidates: vec![],
         recall_result: None,
     }
 }
 
-pub(crate) fn bind_parts(
-    store: &agentlaw_storage::Store,
-    connection: &rusqlite::Connection,
-    binding: &str,
-    path: &str,
+fn select_project(
+    ctx: &mut LaneCtx<'_>,
+    lookup: &ProjectLookup,
     id: &str,
-) -> Result<ProjectConnection> {
-    crate::context::absolute_project_path(path)?;
+) -> Result<ConnectResponse> {
     validate_id(id)?;
-    match store.read_catalog(id) {
+    match ctx.source.read_catalog(id) {
         Ok(_) => {}
         Err(agentlaw_storage::Error::NotFound(_)) => {
             return Err(DomainError::new(
@@ -188,47 +155,99 @@ pub(crate) fn bind_parts(
         }
         Err(e) => return source(Err(e)),
     }
-    sql(connection.execute("INSERT INTO associations(binding,path,project) VALUES(?1,?2,?3) ON CONFLICT(binding,path) DO UPDATE SET project=excluded.project",params![binding,path,id]))?;
-    Ok(ProjectConnection {
-        project_id: id.into(),
-        project_path: path.into(),
-    })
+    let binding = &ctx.identity.binding_id;
+    let connection = &mut ctx.control.connection;
+    lookup.recheck_spellings(connection, binding)?;
+    let direct = &lookup.direct;
+    let associations = direct.associations(connection, binding)?;
+    if associations.is_empty() {
+        if lookup.inherited_project(connection, binding)?.as_deref() != Some(id) {
+            sql(connection.execute(
+                "INSERT INTO associations(binding,path,project) VALUES(?1,?2,?3)",
+                params![binding, direct.key, id],
+            ))?;
+        }
+    } else if associations.iter().any(|(_, project)| project != id) {
+        let tx = sql(connection.transaction())?;
+        for (path, _) in associations {
+            sql(tx.execute(
+                "UPDATE associations SET project=?3 WHERE binding=?1 AND path=?2 AND project<>?3",
+                params![binding, path, id],
+            ))?;
+        }
+        sql(tx.commit())?;
+    }
+    Ok(connection_response(&direct.requested, id))
 }
 
-pub(crate) fn create_and_bind_parts(
-    store: &agentlaw_storage::Store,
-    connection: &rusqlite::Connection,
-    binding: &str,
-    path: &str,
-    proposed_id: &str,
-    proposed_operation: &str,
-    proposed_payload: &Value,
-) -> Result<ProjectConnection> {
-    let existing: Option<(String, String, String)> = sql(connection
-        .query_row(
-            "SELECT project,operation,payload FROM project_creations WHERE binding=?1 AND path=?2",
-            params![binding, path],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional())?;
-    let (id, operation, payload) = if let Some(existing) = existing {
-        existing
-    } else {
-        let payload = encode(proposed_payload)?;
-        sql(connection.execute("INSERT INTO project_creations(binding,path,project,operation,payload) VALUES(?1,?2,?3,?4,?5)",params![binding,path,proposed_id,proposed_operation,payload]))?;
-        (
-            proposed_id.to_owned(),
-            proposed_operation.to_owned(),
-            payload,
-        )
+fn create_project(
+    ctx: &mut LaneCtx<'_>,
+    lookup: &ProjectLookup,
+    new_project: Option<NewProject>,
+) -> Result<ConnectResponse> {
+    let binding = &ctx.identity.binding_id;
+    let connection = &mut ctx.control.connection;
+    lookup.recheck_spellings(connection, binding)?;
+    let direct = &lookup.direct;
+    if let Some(id) = lookup.project(connection, binding)? {
+        return Ok(connection_response(&direct.requested, &id));
+    }
+    let creation = match direct.pending_creation(connection, binding)? {
+        Some(creation) => creation,
+        None => {
+            let new_project = new_project.ok_or_else(|| {
+                DomainError::new(
+                    "project_connection_required",
+                    "The retained project association changed. Discover the project again.",
+                )
+            })?;
+            let project = uuid::Uuid::new_v4().to_string();
+            let payload = json!({
+                "project_id": project,
+                "name": new_project.name,
+                "description": new_project.description,
+                "aliases": [],
+                "repository_observations": [],
+                "catalog_revision": uuid::Uuid::new_v4().to_string(),
+            });
+            let creation = ProjectCreation {
+                path: direct.key.clone(),
+                project,
+                operation: uuid::Uuid::new_v4().to_string(),
+                payload: encode(&payload)?,
+            };
+            sql(connection.execute(
+                "INSERT INTO project_creations(binding,path,project,operation,payload) VALUES(?1,?2,?3,?4,?5)",
+                params![binding, creation.path, creation.project, creation.operation, creation.payload],
+            ))?;
+            creation
+        }
     };
-    source(store.publish_catalog(&operation, &id, decode(&payload)?))?;
-    let result = bind_parts(store, connection, binding, path, &id)?;
-    sql(connection.execute(
-        "UPDATE project_creations SET done=1 WHERE binding=?1 AND path=?2",
-        params![binding, path],
+    complete_project_creation(ctx.source, connection, binding, &creation)?;
+    Ok(connection_response(&direct.requested, &creation.project))
+}
+
+pub(crate) fn complete_project_creation(
+    store: &agentlaw_storage::Store,
+    connection: &mut rusqlite::Connection,
+    binding: &str,
+    creation: &ProjectCreation,
+) -> Result<()> {
+    source(store.publish_catalog(
+        &creation.operation,
+        &creation.project,
+        decode(&creation.payload)?,
     ))?;
-    Ok(result)
+    let tx = sql(connection.transaction())?;
+    sql(tx.execute(
+        "INSERT INTO associations(binding,path,project) VALUES(?1,?2,?3) ON CONFLICT(binding,path) DO NOTHING",
+        params![binding, creation.path, creation.project],
+    ))?;
+    sql(tx.execute(
+        "UPDATE project_creations SET done=1 WHERE binding=?1 AND path=?2 AND operation=?3",
+        params![binding, creation.path, creation.operation],
+    ))?;
+    sql(tx.commit())
 }
 
 pub(crate) fn save_pending(

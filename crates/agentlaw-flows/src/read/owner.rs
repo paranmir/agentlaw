@@ -467,9 +467,7 @@ pub fn discover(ctx: &ReadCtx<'_>, request: &ConnectRequest) -> Result<Value> {
             ));
         }
     }
-    let existing = ctx
-        .control
-        .exact_association(&ctx.identity.binding_id, &request.project_path)?;
+    let existing = ctx.project_connection(&request.project_path)?;
     if let Some(existing) = existing {
         return to_value(ConnectResponse {
             code: None,
@@ -740,11 +738,7 @@ fn resolve_recall_scope(
     if let Some(id) = fixed_project {
         validate_id(id)?;
     } else if let Some(path) = &request.project_path {
-        absolute_project_path(path)?;
-        if let Some(association) = ctx
-            .control
-            .exact_association(&ctx.identity.binding_id, path)?
-        {
+        if let Some(association) = ctx.project_connection(path)? {
             context.project_id = Some(association.project_id);
         } else {
             let candidates = catalog_candidates(ctx, None)?;
@@ -1758,6 +1752,7 @@ fn recall_scoped(
     }
     let notices = ctx
         .control
+        .reader()
         .pending_notices(&ctx.identity.binding_id, context.project_id.as_deref())?;
     if !notices.is_empty() {
         result["pending_batches"] = json!(notices);
