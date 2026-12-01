@@ -169,6 +169,14 @@ impl Store {
                 continue;
             }
             for target in manifest.targets {
+                if target.path.starts_with("catalog/projects/")
+                    && read_set
+                        .watched_scopes
+                        .iter()
+                        .any(|scope| scope["project_id"].is_string())
+                {
+                    return Err(Error::Stale("project overlap corpus changed".into()));
+                }
                 if !target.path.starts_with("current/memory/") {
                     continue;
                 }

@@ -156,6 +156,7 @@ impl Store {
             }
         }
         let mut proposed = BTreeMap::new();
+        let mut catalog_choices = BTreeMap::new();
         for c in &conflicts {
             if let Some(side) = choices.get(&c.conflict_id) {
                 if c.kind == "redirect" {
@@ -168,8 +169,32 @@ impl Store {
                         .as_str()
                         .ok_or_else(|| Error::Corrupt("conflict memory identity".into()))?;
                     proposed.insert(id.to_owned(), state.clone());
+                } else if c.kind == "catalog" {
+                    let record = match side {
+                        ImportSide::Local => &c.local_state,
+                        ImportSide::Incoming => &c.incoming_state,
+                    };
+                    let id = record["project_id"]
+                        .as_str()
+                        .ok_or_else(|| Error::Corrupt("catalog conflict identity".into()))?;
+                    catalog_choices.insert(id.to_owned(), record.clone());
                 }
             }
+        }
+        if !catalog_choices.is_empty() {
+            let mut records = self.list_catalog_locked()?;
+            for record in &mut records {
+                if let Some(choice) = record["project_id"]
+                    .as_str()
+                    .and_then(|id| catalog_choices.remove(id))
+                {
+                    *record = choice;
+                }
+            }
+            if !catalog_choices.is_empty() {
+                return Err(Error::Corrupt("catalog conflict record missing".into()));
+            }
+            catalog::Catalog::new(records)?;
         }
         // A selected structural view must itself be inspectable: no cycles/dangling destinations.
         for id in proposed.keys() {

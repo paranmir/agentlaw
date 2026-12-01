@@ -3,6 +3,7 @@ use super::*;
 use crate::exact::{DeltaBudget, ExactSnapshot};
 use crate::semantic::{QueryVector, SemanticCoverage, SemanticError, SemanticQuery};
 use agentlaw_search::{Hit, ScopeFilter};
+use agentlaw_storage::catalog::{self, Catalog, State};
 
 struct IndexedSearch {
     queries: BTreeMap<String, Discovery>,
@@ -491,10 +492,15 @@ fn catalog_candidates(
     ctx: &ReadCtx<'_>,
     clues: Option<&ProjectClues>,
 ) -> Result<Vec<ProjectCandidate>> {
-    let catalog = source(ctx.source.list_catalog_for_discovery())?;
+    let catalog = source(Catalog::new(source(
+        ctx.source.list_catalog_for_discovery(),
+    )?))?;
     let mut candidates = Vec::new();
-    for p in catalog {
+    for p in catalog.records().values() {
         ctx.request.check()?;
+        if source(catalog::state(p))? != State::Active {
+            continue;
+        }
         let id = p["project_id"]
             .as_str()
             .ok_or_else(|| DomainError::new("catalog_corrupt", "Project identity is missing."))?;
@@ -894,12 +900,6 @@ fn recall_scoped(
         .into());
     }
 
-    let scopes = crate::exact::allowed_scopes(&context);
-    let scope_list: Vec<String> = scopes.into_iter().collect();
-    let procedure_scopes: Vec<String> = scope_list
-        .iter()
-        .map(|s| format!("procedure:{s}"))
-        .collect();
     let (
         mut snapshot,
         findings,
@@ -910,10 +910,11 @@ fn recall_scoped(
         mut full_ids,
         handoff,
         resolved_request,
+        catalog,
     ) = loop {
         check_recall(ctx.request)?;
         let position = exact.position().clone();
-        let selected_request = {
+        let (selected_request, catalog) = {
             let guard = ctx
                 .source
                 .read_snapshot_for_recall()
@@ -922,7 +923,41 @@ fn recall_scoped(
                 exact.advance(&guard, budget)?;
                 continue;
             }
-            resolve_recall_ids(&guard, request)?
+            let records = if context.project_id.is_some() {
+                guard.list_catalog().map_err(recall_source_error)?
+            } else {
+                Vec::new()
+            };
+            let catalog = Catalog::new(records).map_err(recall_source_error)?;
+            if let Some(id) = context.project_id.as_deref() {
+                if existing_project(&catalog, id).as_deref() != Some(id) {
+                    return Err(DomainError::new(
+                        "source_changed",
+                        "The project connection changed during recall.",
+                    )
+                    .with_next_action("Repeat recall from the project folder.")
+                    .into());
+                }
+            }
+            (resolve_recall_ids(&guard, request)?, catalog)
+        };
+        let contexts = project_contexts(&catalog, &context);
+        let scope_list = contexts
+            .iter()
+            .flat_map(crate::exact::allowed_scopes)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let procedure_scopes = scope_list
+            .iter()
+            .map(|scope| format!("procedure:{scope}"))
+            .collect::<Vec<_>>();
+        let matching_ids = |rules, tasks| -> Result<Vec<_>> {
+            let mut ids = BTreeSet::new();
+            for context in &contexts {
+                ids.extend(exact.ids_matching(context, rules, tasks)?);
+            }
+            Ok(ids.into_iter().collect())
         };
         let request = &selected_request;
         let mut findings = BTreeMap::new();
@@ -934,7 +969,12 @@ fn recall_scoped(
             .into_iter()
             .collect();
         let active_tasks = if request.include_active_tasks == Some(true) {
-            exact.ids_matching(&context, false, true)?
+            matching_ids(false, true)?
+        } else {
+            Vec::new()
+        };
+        let rules = if request.recall_for.is_some() {
+            matching_ids(true, false)?
         } else {
             Vec::new()
         };
@@ -948,22 +988,19 @@ fn recall_scoped(
             let found = search_one(ctx, exact, query, &procedure_scopes)?;
             procedure_findings.insert(query.text.clone(), found);
         }
-        let rules = if request.recall_for.is_some() {
-            exact.ids_matching(&context, true, false)?
-        } else {
-            Vec::new()
-        };
         if request.recall_for.is_some() {
             if let Some(targets) = &request.work_targets {
-                for (id, reading) in
-                    exact.work_targets(context.project_id.as_deref().unwrap(), targets)?
-                {
-                    match reading {
-                        Reading::Required => {
-                            selected.insert(id);
-                        }
-                        Reading::Related => {
-                            previews.insert(id);
+                for context in &contexts {
+                    for (id, reading) in
+                        exact.work_targets(context.project_id.as_deref().unwrap(), targets)?
+                    {
+                        match reading {
+                            Reading::Required => {
+                                selected.insert(id);
+                            }
+                            Reading::Related => {
+                                previews.insert(id);
+                            }
                         }
                     }
                 }
@@ -1367,8 +1404,10 @@ fn recall_scoped(
             full_ids,
             handoff,
             selected_request,
+            catalog,
         );
     };
+    snapshot.normalize_project_scopes(&catalog);
     let request = &resolved_request;
     let mut queries = BTreeMap::new();
     let mut weak = BTreeSet::new();
@@ -1666,7 +1705,8 @@ fn recall_scoped(
             {
                 let mut descriptors = Vec::new();
                 for head in unit.heads() {
-                    let applicability = scope_value(&head.metadata["applicability"])?;
+                    let mut applicability = scope_value(&head.metadata["applicability"])?;
+                    normalize_project_scope(&catalog, &mut applicability);
                     if scope_matches(&applicability, &context) {
                         let descriptor = json!({"procedure_id":id,"name":head.metadata["name"],"use_when":head.metadata["use_when"],"applicability":applicability});
                         if !descriptors.contains(&descriptor) {

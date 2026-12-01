@@ -17,6 +17,7 @@ impl Store {
         if staged.ensure_clean()? != incoming.source_position.sequence {
             return Err(Error::Stale("staged source changed".into()));
         }
+        catalog::Catalog::new(staged.list_catalog_locked()?)?;
         self.validate_import_lineage_locked(staged, expected_generation, &old_history, &incoming)
     }
     pub(super) fn validate_import_lineage_locked(
@@ -379,6 +380,7 @@ impl Store {
         if staged.ensure_clean()? != incoming.source_position.sequence {
             return Err(Error::Stale("staged source changed after audit".into()));
         }
+        catalog::Catalog::new(staged.list_catalog_locked()?)?;
         self.validate_import_lineage_locked(staged, expected_generation, &old_history, &incoming)?;
         let mut targets = Vec::new();
         let mut refs = Vec::new();

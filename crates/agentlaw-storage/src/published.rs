@@ -446,6 +446,12 @@ impl SourceReadGuard<'_> {
     pub fn list_catalog(&self) -> Result<Vec<serde_json::Value>> {
         self.store.list_catalog_locked()
     }
+    pub fn visit_current(
+        &self,
+        mut visit: impl FnMut(crate::CurrentUnit) -> Result<()>,
+    ) -> Result<()> {
+        self.store.visit_current_locked(&mut visit)
+    }
     pub fn read_closure(
         &self,
         ids: &[String],

@@ -7,6 +7,12 @@ or the user's decisions.
 
 For installation and harness setup, see the [installation guide](installation.md).
 
+## Managing projects
+
+Run `agentlaw project list` to distinguish projects by ID, description, local paths and memory count. To rename a project or edit its description, use `agentlaw project update <id> --name "Work" --description "Team repository"`.
+
+Use `agentlaw project archive <id>` to see which memories will stay with the archived project. To use those memories under another project, preview `agentlaw project merge <source> <target>` instead. Add `--confirm` to the chosen command to apply it to the current state. The source disappears from connection candidates. After a merge, existing source connections use the target. After archival, select an active project to reconnect the folder.
+
 ## CLI help and input
 
 No arguments, `--help`, `-h`, and bare `help` return root JSON with `name`, a

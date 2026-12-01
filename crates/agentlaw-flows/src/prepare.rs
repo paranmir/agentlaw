@@ -5,12 +5,21 @@ use crate::semantic::{PiecePlan, PieceVectorReuse, SemanticError};
 use crate::store::*;
 use crate::*;
 use crate::{context::*, write::*};
-use agentlaw_storage::{CurrentUnit, Head, Mutation, UnitState};
+use agentlaw_storage::{catalog::Catalog, CurrentUnit, Head, Mutation, UnitState};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 trait ReviewSource {
     fn position(&self) -> Result<agentlaw_storage::published::SourcePosition>;
+    fn scopes(&self, context: &RequestContext) -> Vec<String> {
+        crate::exact::allowed_scopes(context)
+    }
+    fn overlap_scopes(&self, scope: &Applicability) -> Vec<String> {
+        vec![scope_token(scope)]
+    }
+    fn head_scope(&self, metadata: &Value) -> Result<Applicability> {
+        scope_value(&metadata["applicability"])
+    }
     fn heads(&self, ids: &[String]) -> Result<Vec<crate::exact::HeadRecord>>;
     fn identical_bodies(&self, body: &str) -> Result<Vec<String>>;
     fn related(&self, ids: &[String]) -> Result<Vec<(String, String)>>;
@@ -28,10 +37,36 @@ struct ReadReview<'a, 'b, 'c> {
     plans: &'c mut BTreeMap<usize, Option<PiecePlan>>,
     reuse: &'c PieceVectorReuse,
     selected: Option<(usize, usize)>,
+    catalog: &'a Catalog,
 }
 impl ReviewSource for ReadReview<'_, '_, '_> {
+    fn scopes(&self, context: &RequestContext) -> Vec<String> {
+        project_contexts(self.catalog, context)
+            .iter()
+            .flat_map(crate::exact::allowed_scopes)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+    fn overlap_scopes(&self, scope: &Applicability) -> Vec<String> {
+        let Some(project) = scope.project_id.as_deref() else {
+            return vec![scope_token(scope)];
+        };
+        let mut scopes = vec![scope_token(scope)];
+        for id in self.catalog.members(project).filter(|id| *id != project) {
+            let mut source = scope.clone();
+            source.project_id = Some(id.to_owned());
+            scopes.push(scope_token(&source));
+        }
+        scopes
+    }
     fn position(&self) -> Result<agentlaw_storage::published::SourcePosition> {
         Ok(self.exact.position().clone())
+    }
+    fn head_scope(&self, metadata: &Value) -> Result<Applicability> {
+        let mut scope = scope_value(&metadata["applicability"])?;
+        normalize_project_scope(self.catalog, &mut scope);
+        Ok(scope)
     }
     fn heads(&self, ids: &[String]) -> Result<Vec<crate::exact::HeadRecord>> {
         self.exact.heads(ids)
@@ -66,7 +101,7 @@ impl ReviewSource for ReadReview<'_, '_, '_> {
         crate::read::preparation_channels(self.ctx, self.exact, query, scopes, planned)
     }
     fn snapshot(&self, ids: &[String], procedures: &[String]) -> Result<Snapshot> {
-        let snapshot = crate::read::snapshot_selected_read(
+        let mut snapshot = crate::read::snapshot_selected_read(
             self.ctx.source,
             self.ctx.request,
             ids,
@@ -78,6 +113,7 @@ impl ReviewSource for ReadReview<'_, '_, '_> {
                 "Source changed during preparation; retry.",
             ));
         }
+        snapshot.normalize_project_scopes(self.catalog);
         Ok(snapshot)
     }
 }
@@ -86,6 +122,9 @@ trait Preparation {
     fn identity(&self) -> StoreIdentity;
     fn request(&self) -> &RequestControl;
     fn context(&self, path: Option<&str>) -> Result<RequestContext>;
+    fn project_catalog(&self, _project: Option<&str>) -> Result<Catalog> {
+        source(Catalog::new(Vec::new()))
+    }
     fn load(&self, reference: &PendingBatchRef) -> Result<(Retained, String, Option<String>)>;
     fn authoring_result(&self, token: &str) -> Result<Option<(String, String, Option<String>)>>;
     fn authoring_basis(&self, token: &str) -> Result<Option<String>>;
@@ -111,6 +150,22 @@ struct ReadPreparation<'a, 'b, 'c> {
     reuse: PieceVectorReuse,
 }
 impl Preparation for ReadPreparation<'_, '_, '_> {
+    fn project_catalog(&self, project: Option<&str>) -> Result<Catalog> {
+        let guard = source(self.ctx.source.read_snapshot())?;
+        if guard.position() != self.exact.position() {
+            return Err(DomainError::new(
+                "source_changed",
+                "Source changed during preparation; retry.",
+            ));
+        }
+        let catalog = source(Catalog::new(source(guard.list_catalog())?))?;
+        if let Some(id) = project {
+            if existing_project(&catalog, id).as_deref() != Some(id) {
+                return Err(project_scope_changed());
+            }
+        }
+        Ok(catalog)
+    }
     fn identity(&self) -> StoreIdentity {
         let id = self.ctx.identity;
         StoreIdentity {
@@ -174,6 +229,7 @@ impl Preparation for ReadPreparation<'_, '_, '_> {
         context: &RequestContext,
         proposals: &[MemoryProposal],
     ) -> Result<Snapshot> {
+        let catalog = self.project_catalog(context.project_id.as_deref())?;
         write_material(
             &mut ReadReview {
                 ctx: self.ctx,
@@ -181,6 +237,7 @@ impl Preparation for ReadPreparation<'_, '_, '_> {
                 plans: &mut self.plans,
                 reuse: &self.reuse,
                 selected: None,
+                catalog: &catalog,
             },
             context,
             proposals,
@@ -192,6 +249,7 @@ impl Preparation for ReadPreparation<'_, '_, '_> {
         prepared: &PreparedIntent,
         affected: &BTreeSet<String>,
     ) -> Result<(Vec<CurrentState>, Vec<DomainError>)> {
+        let catalog = self.project_catalog(None)?;
         overlap_candidates(
             &mut ReadReview {
                 ctx: self.ctx,
@@ -199,6 +257,7 @@ impl Preparation for ReadPreparation<'_, '_, '_> {
                 plans: &mut self.plans,
                 reuse: &self.reuse,
                 selected: None,
+                catalog: &catalog,
             },
             snapshot,
             prepared,
@@ -222,7 +281,11 @@ impl Preparation for ReadPreparation<'_, '_, '_> {
     }
     fn nearby(&mut self, query: &str, path: Option<&str>) -> Result<Value> {
         let context = self.context(path)?;
-        let scopes: Vec<_> = crate::exact::allowed_scopes(&context)
+        let catalog = self.project_catalog(context.project_id.as_deref())?;
+        let scopes: Vec<_> = project_contexts(&catalog, &context)
+            .iter()
+            .flat_map(crate::exact::allowed_scopes)
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|scope| format!("procedure:{scope}"))
             .collect();
@@ -306,7 +369,7 @@ fn write_material(
         if p.applies_to.is_none() {
             if let Some(reference) = p.parent_refs.iter().flatten().next() {
                 if let Some(head) = review.heads(&[reference.memory_id.clone()])?.first() {
-                    let applicability = scope_value(&head.metadata["applicability"])?;
+                    let applicability = review.head_scope(&head.metadata)?;
                     scope_context.project_id = applicability.project_id;
                     if let Some(machine) = applicability.machine_id {
                         scope_context.machine_id = machine;
@@ -336,10 +399,11 @@ fn write_material(
             };
             review.select_proposal(index, body)?;
             ids.extend(review.identical_bodies(body)?);
+            let scopes = review.scopes(&scope_context);
             for record in query_records(body) {
                 ids.extend(
                     review
-                        .search(&crate::exact::allowed_scopes(&scope_context), record)?
+                        .search(&scopes, record)?
                         .hits
                         .into_iter()
                         .map(|hit| hit.memory_id),
@@ -385,8 +449,9 @@ fn overlap_candidates(
         }
         let body = proposal_body(p, &[])?;
         review.select_proposal(index, body)?;
+        let scopes = review.overlap_scopes(scope);
         for record in query_records(body) {
-            let channels = review.search(&[scope_token(scope)], record)?;
+            let channels = review.search(&scopes, record)?;
             if let Some(id) = admitted(&channels) {
                 if !affected.contains(&id) {
                     chosen.insert(id);
@@ -506,16 +571,7 @@ pub fn prepare_connect(ctx: &ReadCtx<'_>, request: ConnectRequest) -> Result<Pre
                 .as_ref()
                 .ok_or_else(|| DomainError::new("invalid_input", "project_id is required."))?;
             validate_id(id)?;
-            match ctx.source.read_catalog(id) {
-                Ok(_) => {}
-                Err(agentlaw_storage::Error::NotFound(_)) => {
-                    return Err(DomainError::new(
-                        "project_not_found",
-                        "The selected project does not exist.",
-                    ))
-                }
-                Err(error) => return source(Err(error)),
-            }
+            require_active_project(ctx.source.read_catalog(id))?;
             if lookup.is_exact() {
                 ConnectPlanKind::Select {
                     path: request.project_path,
@@ -1272,11 +1328,17 @@ fn prepare_procedure(access: &mut impl Preparation, r: &RememberRequest) -> Resu
                 .then(|| context.machine_id.clone()),
         })
     } else if !parents.is_empty() {
-        let first = scope_value(&parents[0].metadata["applicability"])?;
-        if parents
+        let catalog = access.project_catalog(context.project_id.as_deref())?;
+        let mut scopes = parents
             .iter()
-            .any(|h| scope_value(&h.metadata["applicability"]).ok().as_ref() != Some(&first))
-        {
+            .map(|head| {
+                let mut scope = scope_value(&head.metadata["applicability"])?;
+                normalize_project_scope(&catalog, &mut scope);
+                Ok(scope)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let first = scopes.remove(0);
+        if scopes.iter().any(|scope| scope != &first) {
             return Err(DomainError::new(
                 "metadata_resolution_required",
                 "Specify applies_to because procedure parent scopes differ.",

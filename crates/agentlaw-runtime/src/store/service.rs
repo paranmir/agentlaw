@@ -372,6 +372,39 @@ impl StoreService {
             json!({"lexical_complete":true,"semantic_complete":semantic_complete,"diagnostics":diagnostic.into_iter().collect::<Vec<_>>()}),
         )
     }
+    pub(crate) fn project_admin(
+        &self,
+        command: crate::protocol::AdminCommand,
+        control: &RequestControl,
+    ) -> Result<Value> {
+        use crate::protocol::AdminCommand::{ProjectArchive, ProjectList, ProjectMerge};
+        match &command {
+            ProjectList
+            | ProjectArchive { confirm: false, .. }
+            | ProjectMerge { confirm: false, .. } => {
+                let reader = ControlReader::open(&self.identity.local)?;
+                super::projects::inspect(
+                    &self.source,
+                    &reader,
+                    &self.identity.binding_id,
+                    command,
+                    control,
+                )
+            }
+            _ => match self
+                .lane
+                .sender()
+                .call(LaneCommand::ProjectChange(command), control)?
+            {
+                LaneReply::Project(value) => Ok(value),
+                _ => Err(DomainError::new(
+                    "store_unavailable",
+                    "Unexpected project change reply.",
+                )),
+            },
+        }
+    }
+
     pub fn continuity_save(&self, control: &RequestControl) -> Result<Value> {
         control.check()?;
         agentlaw_contracts::to_value(crate::git::git_ops::continuity_save(

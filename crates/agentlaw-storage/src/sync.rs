@@ -234,6 +234,7 @@ impl Store {
         new.audit_current(staged)?;
         new.assert_history_preserved(&old)?;
         let _gate = staged.lock()?;
+        catalog::Catalog::new(staged.list_catalog_locked()?)?;
         self.validate_import_lineage_locked(staged, old.source_position.sequence, &old, &new)
     }
 
@@ -554,6 +555,45 @@ impl Store {
             return Err(Error::CancelledBeforeDecision);
         }
         self.check_overlay_guard_locked(guard)?;
+        let catalog_targets = targets
+            .iter()
+            .filter(|target| target.path.starts_with("catalog/projects/"))
+            .collect::<Vec<_>>();
+        if !catalog_targets.is_empty() {
+            let mut catalog: BTreeMap<String, Value> = self
+                .list_catalog_locked()?
+                .into_iter()
+                .map(|record| {
+                    (
+                        record["project_id"]
+                            .as_str()
+                            .expect("validated catalog identity")
+                            .to_owned(),
+                        record,
+                    )
+                })
+                .collect();
+            for target in catalog_targets {
+                let mut frames = codec::read(
+                    "catalog",
+                    &mut BufReader::new(File::open(dir.join(&target.image))?),
+                )?;
+                if frames.len() != 1 {
+                    return Err(Error::Corrupt("catalog cardinality".into()));
+                }
+                let frame = frames.pop().unwrap();
+                let record = codec::parse_json(&frame.payload)?;
+                validate_id(&frame.key)?;
+                if record["project_id"] != frame.key
+                    || target.path
+                        != format!("catalog/projects/{}/{}.md", &frame.key[..2], frame.key)
+                {
+                    return Err(Error::Corrupt("catalog target identity".into()));
+                }
+                catalog.insert(frame.key, record);
+            }
+            catalog::Catalog::new(catalog.into_values().collect())?;
+        }
         let prior = self.ensure_clean()?;
         let receipt = PublishReceipt {
             operation_id: operation_id.into(),

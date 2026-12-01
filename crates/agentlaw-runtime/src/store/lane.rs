@@ -45,6 +45,7 @@ pub struct ImportPublishInput {
 }
 pub enum LaneCommand {
     Apply(Prepared),
+    ProjectChange(crate::protocol::AdminCommand),
     Recover,
     SyncPersist(SyncOperationRow),
     SyncReserve {
@@ -71,6 +72,7 @@ pub enum LaneCommand {
 }
 pub enum LaneReply {
     Applied(Applied),
+    Project(serde_json::Value),
     Published(PublishReceipt),
     ImportReceipt(Option<PublishReceipt>),
     Reserved(bool),
@@ -334,6 +336,10 @@ fn execute(ctx: &mut LaneCtx<'_>, command: LaneCommand) -> (Result<LaneReply>, b
     match command {
         LaneCommand::Apply(prepared) => (
             agentlaw_flows::apply::apply(ctx, prepared).map(LaneReply::Applied),
+            true,
+        ),
+        LaneCommand::ProjectChange(command) => (
+            super::projects::change(ctx, command).map(LaneReply::Project),
             true,
         ),
         LaneCommand::Recover => {

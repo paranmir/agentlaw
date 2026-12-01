@@ -284,7 +284,7 @@ impl ControlReader {
     pub(crate) fn project_path_spellings(&self, binding: &str) -> Result<Vec<String>> {
         project_path_spellings(&self.connection, binding)
     }
-    pub(crate) fn project_associations(&self, binding: &str) -> Result<Vec<(String, String)>> {
+    pub fn project_associations(&self, binding: &str) -> Result<Vec<(String, String)>> {
         project_associations(&self.connection, binding)
     }
     pub fn active_projection(

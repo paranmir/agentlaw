@@ -1,7 +1,9 @@
 //! Typed command execution. Resource acquisition starts at this boundary.
 
 use super::{
-    commands::{Command, HelpFormat, McpCommand, SupportCommand, UpdateArgs, UpdateCommand},
+    commands::{
+        Command, HelpFormat, McpCommand, ProjectCommand, SupportCommand, UpdateArgs, UpdateCommand,
+    },
     general, help, input, procedure, share, sync,
 };
 use agentlaw_app::{config, frontend::RuntimeBackend, Backend};
@@ -82,6 +84,7 @@ pub(crate) fn execute(command: Command) -> Result<Option<Value>> {
         Command::Machine { command } => general::machine(command)?,
         Command::History { command } => general::history(command)?,
         Command::Store { command } => general::store(command)?,
+        Command::Project { command } => project(command)?,
         Command::LearnedProcedure { command } => return procedure::execute(command),
         Command::Continuity { command } => general::continuity(command)?,
         Command::Sync { command } => sync::execute(command)?,
@@ -94,6 +97,27 @@ pub(crate) fn execute(command: Command) -> Result<Option<Value>> {
         }
     };
     Ok(Some(value))
+}
+
+fn project(command: ProjectCommand) -> Result<Value> {
+    use agentlaw_runtime::protocol::AdminCommand;
+    general::runtime_admin(match command {
+        ProjectCommand::List => AdminCommand::ProjectList,
+        ProjectCommand::Update(args) => AdminCommand::ProjectUpdate {
+            project_id: args.id,
+            name: args.name,
+            description: args.description,
+        },
+        ProjectCommand::Archive(args) => AdminCommand::ProjectArchive {
+            project_id: args.id,
+            confirm: args.confirm,
+        },
+        ProjectCommand::Merge(args) => AdminCommand::ProjectMerge {
+            source: args.source,
+            target: args.target,
+            confirm: args.confirm,
+        },
+    })
 }
 
 fn update(args: UpdateArgs) -> Result<Value> {

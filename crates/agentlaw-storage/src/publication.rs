@@ -104,6 +104,7 @@ impl Store {
             if dir.join("published").exists() {
                 return Ok(m.receipt);
             }
+            self.validate_mutation_projects_locked(&mutations)?;
             self.validate_prefixes_locked(prefix_conditions)?;
             if let Some(read_set) = read_set {
                 self.validate_publication_read_set_locked(read_set, !prefix_conditions.is_empty())?;
@@ -139,6 +140,7 @@ impl Store {
             self.redo(&dir, &m, fault)?;
             return Ok(m.receipt);
         }
+        self.validate_mutation_projects_locked(&mutations)?;
         self.validate_prefixes_locked(prefix_conditions)?;
         if expected_generation.is_some_and(|g| g != prior) {
             return Err(Error::Stale(
@@ -300,6 +302,7 @@ impl Store {
         }
         let _l = self.lock()?;
         self.recover_locked()?;
+        self.validate_mutation_projects_locked(&mutations)?;
         self.validate_prefixes_locked(prefix_conditions)?;
         if let Some(read_set) = read_set {
             self.validate_publication_read_set_locked(read_set, !prefix_conditions.is_empty())?;

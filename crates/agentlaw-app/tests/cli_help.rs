@@ -256,6 +256,11 @@ fn every_public_help_node_works_with_hostile_state_and_open_stdin() {
         &["machine", "name"],
         &["doctor"],
         &["repair"],
+        &["project"],
+        &["project", "list"],
+        &["project", "update"],
+        &["project", "archive"],
+        &["project", "merge"],
         &["history"],
         &["history", "export"],
         &["store"],
@@ -559,5 +564,44 @@ fn equals_value_is_literal_and_end_of_options_does_not_trigger_help() {
         &["call", "--json", "-", "--", "--help"][..],
     ] {
         invalid_arguments(&home.run(args), false);
+    }
+}
+
+#[test]
+fn fr_03_9_pm_09_project_arguments_fail_before_opening_state_or_stdin() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    let cases: &[&[&str]] = &[
+        &["project", "update", id],
+        &["project", "update", "--name", "Release"],
+        &["project", "update", id, "--name"],
+        &[
+            "project", "update", id, "--name", "First", "--name", "Second",
+        ],
+        &[
+            "project",
+            "update",
+            id,
+            "--description",
+            "First",
+            "--description",
+            "Second",
+        ],
+        &["project", "update", "11111111", "--name", "Release"],
+        &["project", "update", id, "--name", ""],
+        &["project", "update", id, "--name", " \t "],
+        &["project", "archive", "--confirm"],
+        &["project", "archive", id, "--confirm", "--confirm"],
+        &["project", "archive", "11111111", "--confirm"],
+        &["project", "merge", id, "--confirm"],
+        &["project", "merge", id, "11111111", "--confirm"],
+        &["project", "merge", id, id, "--confirm", "--confirm"],
+    ];
+    for state_is_file in [true, false] {
+        let home = HostileHome::new(state_is_file);
+        let metadata = successful_json(&home.run(&["describe", "project"]));
+        assert_eq!(metadata["path"], json!(["project"]));
+        for args in cases {
+            invalid_arguments(&home.run(args), false);
+        }
     }
 }
