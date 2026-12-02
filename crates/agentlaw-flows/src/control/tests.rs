@@ -186,6 +186,8 @@ impl FolderDiscovery {
             binding_id: uuid::Uuid::new_v4().to_string(),
             history_limit: 8192,
             response_limit: 65536,
+            memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+            procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
             config_file: None,
         };
         Self {

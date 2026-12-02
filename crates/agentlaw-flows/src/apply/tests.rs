@@ -38,6 +38,8 @@ fn procedure_authorization_is_consumed_and_publication_is_recorded() {
         binding_id: id(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     let request = RequestControl::default();
@@ -109,6 +111,8 @@ fn cancellation_before_decision_preserves_source_and_retains_submission() {
         binding_id: id(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     let normal = RequestControl::default();
@@ -175,6 +179,8 @@ fn decided_publication_recovers_even_if_request_was_cancelled() {
         binding_id: id(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     let mutation = procedure(&identity.machine_id);
@@ -220,6 +226,8 @@ fn connect_rechecks_catalog_and_persists_association_before_follow_up() {
         binding_id: id(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     let request = RequestControl::default();
@@ -283,6 +291,8 @@ impl PrefixLifecycle {
             binding_id: LIFECYCLE_BINDING.into(),
             history_limit: 8192,
             response_limit: 65536,
+            memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+            procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
             config_file: None,
         };
         let mut writer = crate::control::ControlWriter::open(&identity.local).unwrap();
@@ -908,6 +918,8 @@ fn inspect_terminal_outcome(f: &PrefixLifecycle, binding: &str, operation: &str)
         binding_id: binding.into(),
         history_limit: f.identity.history_limit,
         response_limit: f.identity.response_limit,
+        memory_candidate_limit: f.identity.memory_candidate_limit,
+        procedure_candidate_limit: f.identity.procedure_candidate_limit,
         config_file: None,
     };
     let ctx = ReadCtx {
@@ -942,6 +954,8 @@ fn fr_03_7_create_retry_with_alias_finishes_published_catalog_operation() {
         binding_id: id(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: None,
     };
     let project = id();

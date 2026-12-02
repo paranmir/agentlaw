@@ -2494,12 +2494,6 @@ fn fr_06_5_aggregate_contextual_rules_and_required_reference_survive_response_li
     let source = tmp.path().join("source");
     initialize(&state, &source);
     let _runtime = RuntimeCleanup(state.clone());
-    let (out, _) = run(
-        &state,
-        &["config", "set", "response_limit_bytes", "4096"],
-        None,
-    );
-    assert!(out.status.success());
     let reference_body = format!("Reference: {}", "R".repeat(1000));
     let (_, reference) = run(
         &state,
@@ -2582,13 +2576,26 @@ fn fr_06_5_aggregate_contextual_rules_and_required_reference_survive_response_li
         assert_eq!(related[0]["source_memory_ids"], json!(expected_sources));
         assert!(related[0].get("source_memory_id").is_none());
     };
-    let (_, response) = run(
-        &state,
-        &["call", "--json", "-"],
-        Some(
-            json!({"action":"recall","recall":{"recall_for":"unrelated task","memory_candidate_limit":3}}),
-        ),
+    let request = json!({
+        "action":"recall",
+        "recall":{"recall_for":"unrelated task","memory_candidate_limit":3}
+    });
+    let (out, inline) = run(&state, &["call", "--json", "-"], Some(request.clone()));
+    assert!(out.status.success(), "{inline}");
+    assert!(inline.get("artifact").is_none(), "{inline}");
+    assert_eq!(
+        inline["candidate_counts"]["memories"],
+        json!({"matched":3,"shown":3})
     );
+    assert_candidate_paths(&inline);
+
+    let (out, config) = run(
+        &state,
+        &["config", "set", "response_limit_bytes", "4096"],
+        None,
+    );
+    assert!(out.status.success(), "{config}");
+    let (_, response) = run(&state, &["call", "--json", "-"], Some(request));
     assert_eq!(response["code"], "complete_content_in_file", "{response}");
     assert_eq!(response["content_read"], false);
     let bytes = std::fs::read(response["artifact"]["path"].as_str().unwrap()).unwrap();
@@ -2617,11 +2624,19 @@ fn fr_06_5_aggregate_contextual_rules_and_required_reference_survive_response_li
     assert!(response["next_action"]
         .as_str()
         .is_some_and(|text| !text.is_empty()));
-    assert_eq!(
-        packet["candidate_counts"]["memories"],
-        json!({"matched":3,"shown":3})
-    );
-    assert_candidate_paths(&packet);
+    let assert_omitted_candidates = |content: &Value| {
+        assert_eq!(
+            content["candidate_counts"]["memories"],
+            json!({"matched":3,"shown":0})
+        );
+        assert!(
+            content
+                .get("candidates")
+                .is_none_or(|value| { value.as_array().is_some_and(Vec::is_empty) }),
+            "{content}"
+        );
+    };
+    assert_omitted_candidates(&packet);
     assert!(packet
         .get("undelivered_required")
         .is_none_or(|v| v.as_array().unwrap().is_empty()));
@@ -2643,7 +2658,7 @@ fn fr_06_5_aggregate_contextual_rules_and_required_reference_survive_response_li
         unbound_packet["partial_recall"]["code"], "complete_content_in_file",
         "partial recall must be inside the one delivered file"
     );
-    assert_candidate_paths(&unbound_packet["partial_recall"]);
+    assert_omitted_candidates(&unbound_packet["partial_recall"]);
     assert_mandatory(&unbound_packet["partial_recall"]);
     assert_eq!(unbound["content_read"], false);
     assert!(unbound["next_action"]
@@ -3295,46 +3310,61 @@ fn fr_01_6_failed_delivery_lists_only_fully_selected_tasks() {
                 .map(|entry| entry["memory_ref"]["memory_id"].clone()),
         );
     }
+    let selected = json!({"project_path":project,"include_active_tasks":true,"memory_ids":[ids[0]],"recall_for":"release check","memory_candidate_limit":30});
+    let choices = json!({"project_path":project,"include_active_tasks":true,"recall_for":"unrelated subject","memory_candidate_limit":30});
+
+    f.memory("Verify the signed deployment record.", "user", true);
+    let inline = f.success("recall", choices.clone());
+    assert!(inline.get("artifact").is_none(), "ER-08: {inline}");
+    assert_eq!(inline["active_task_count"], ids.len());
+    assert!(inline.get("active_task_handoff").is_none(), "{inline}");
+    let counts = &inline["candidate_counts"]["memories"];
+    assert_eq!(counts["matched"], ids.len());
+    let shown = counts["shown"].as_u64().unwrap() as usize;
+    assert!((1..ids.len()).contains(&shown), "ER-08: {counts}");
+    let candidates = inline["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), shown);
+    assert!(
+        candidates
+            .iter()
+            .all(|entry| { ids.contains(&entry["memory_id"]) && entry.get("objective").is_some() }),
+        "{inline}"
+    );
+
+    let result = f.success("recall", selected.clone());
+    assert_eq!(
+        result["code"], "complete_content_in_file",
+        "ER-07: {result}"
+    );
+    let path = Path::new(result["artifact"]["path"].as_str().unwrap());
+    let full: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(full["active_task_count"], ids.len());
+    assert!(full.get("active_task_handoff").is_none(), "{full}");
+    let memories = full["memories"].as_array().unwrap();
+    assert_eq!(memories.len(), 1, "{full}");
+    assert_eq!(memories[0]["memory_id"], ids[0]);
+    let directory = path.parent().unwrap().to_path_buf();
+
     f.memory(
-        &"Verify the signed deployment record. ".repeat(220),
+        &"Compare the signing certificate against the deployment record. ".repeat(100),
         "user",
         true,
     );
-    let selected = json!({"project_path":project,"include_active_tasks":true,"memory_ids":[ids[0]],"recall_for":"release check","memory_candidate_limit":30});
-    let choices = json!({"project_path":project,"include_active_tasks":true,"recall_for":"unrelated subject","memory_candidate_limit":30});
-    let mut directory = None;
-    for request in [&selected, &choices] {
-        let result = f.success("recall", request.clone());
-        assert_eq!(
-            result["code"], "complete_content_in_file",
-            "FR-01.6 ER-07/ER-08: {result}"
-        );
-        let path = Path::new(result["artifact"]["path"].as_str().unwrap());
-        let full: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(full["active_task_count"], ids.len());
-        assert!(full.get("active_task_handoff").is_none(), "{full}");
-        let candidates = full["candidates"].as_array().unwrap();
-        assert!(
-            candidates
-                .iter()
-                .any(|entry| entry["memory_id"] == ids[1] && entry.get("objective").is_some()),
-            "{full}"
-        );
-        if request == &selected {
-            assert!(full["memories"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|entry| entry["memory_id"] == ids[0]));
-        } else {
-            assert!(
-                full["memories"].as_array().is_none_or(Vec::is_empty),
-                "{full}"
-            );
-        }
-        directory = Some(path.parent().unwrap().to_path_buf());
-    }
-    let directory = directory.unwrap();
+    let result = f.success("recall", choices.clone());
+    assert_eq!(
+        result["code"], "complete_content_in_file",
+        "ER-08: {result}"
+    );
+    let path = Path::new(result["artifact"]["path"].as_str().unwrap());
+    assert_eq!(path.parent(), Some(directory.as_path()));
+    let full: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(full["active_task_count"], ids.len());
+    assert!(full.get("active_task_handoff").is_none(), "{full}");
+    assert!(
+        full["memories"].as_array().is_none_or(Vec::is_empty),
+        "{full}"
+    );
+
     assert!(directory
         .canonicalize()
         .unwrap()
@@ -3717,6 +3747,8 @@ impl RestartFixture {
                 binding_id: RESTART_BINDING.into(),
                 history_limit: 8192,
                 response_limit: 65536,
+                memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+                procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
                 config_file: None,
             },
         }
@@ -5037,4 +5069,130 @@ fn cancelled_changed_head_reread_records_rejection_before_restart() {
     let restarted = RestartFixture::open(dir.path());
     restarted.recover();
     assert_eq!(check_outcome(&restarted), outcome);
+}
+
+#[test]
+fn fr_05_4_recall_uses_each_installed_candidate_limit_unless_overridden() {
+    use agentlaw_storage::{CurrentUnit, Head, Mutation, Store, UnitState};
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let source = temp.path().join("store");
+    let runtime = RuntimeCleanup(state.clone());
+    let id = || uuid::Uuid::new_v4().to_string();
+    let store = Store::open(&source, temp.path().join("candidate-publisher")).unwrap();
+    let origin = json!({"machine_id":id(),"user_id":"personal"});
+    let mutations = [("memory", 11), ("learned_procedure", 6)]
+        .into_iter()
+        .flat_map(|(kind, count)| {
+            let origin = &origin;
+            (0..count).map(move |_| {
+                let mut metadata = json!({
+                    "change_id":id(), "applicability":{"scope":"user"},
+                    "origin":origin, "recorded_at_ms":0
+                });
+                let body = if kind == "memory" {
+                    metadata["is_rule"] = json!(false);
+                    metadata["relations"] = json!([]);
+                    metadata["work_targets"] = json!([]);
+                    "candidatefixture evidence"
+                } else {
+                    metadata["name"] = json!("Check the evidence");
+                    metadata["use_when"] = json!("When reviewing candidatefixture evidence");
+                    metadata["evidence_memory_ids"] = json!([]);
+                    "Read the evidence and record the outcome."
+                };
+                Mutation {
+                    unit: CurrentUnit {
+                        entity_id: id(),
+                        entity_type: kind.into(),
+                        state: UnitState::Live {
+                            heads: vec![Head {
+                                metadata,
+                                body: body.into(),
+                            }],
+                        },
+                    },
+                    expected_versions: vec![],
+                    evidence: "Observed candidate evidence".into(),
+                }
+            })
+        })
+        .collect();
+    store.publish(&id(), mutations).unwrap();
+    drop(store);
+
+    let (out, connected) = run(
+        &state,
+        &["store", "connect", "--path", source.to_str().unwrap()],
+        None,
+    );
+    assert!(out.status.success(), "{connected}");
+    runtime.shutdown();
+    let config_path = state.join("config.json");
+    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    let fields = legacy.as_object_mut().unwrap();
+    let keys = ["memory_candidate_limit", "procedure_candidate_limit"];
+    for key in keys {
+        fields.remove(key);
+    }
+    std::fs::write(&config_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+    let base = json!({"recall_for":"candidatefixture"});
+    let check = |input, memory, procedure| {
+        let (out, result) = run(
+            &state,
+            &["call", "--json", "-"],
+            Some(json!({"action":"recall","recall":input})),
+        );
+        assert!(out.status.success(), "{result}");
+        assert_eq!(
+            result["candidate_counts"],
+            json!({
+                "memories":{"matched":11,"shown":memory},
+                "learned_procedures":{"matched":6,"shown":procedure},
+            }),
+            "{result}"
+        );
+    };
+    check(base.clone(), 10, 5);
+
+    for (key, expected, replacement) in [(keys[0], 10, "2"), (keys[1], 5, "3")] {
+        let (out, before) = run(&state, &["config", "get", key], None);
+        assert!(out.status.success(), "{before}");
+        assert_eq!(before["value"], expected);
+        let (out, result) = run(&state, &["config", "set", key, replacement], None);
+        assert!(out.status.success(), "{result}");
+        let (out, after) = run(&state, &["config", "get", key], None);
+        assert!(out.status.success(), "{after}");
+        assert_eq!(after["value"], replacement.parse::<u64>().unwrap());
+    }
+
+    check(base.clone(), 2, 3);
+    for (key, m, p) in [(keys[0], 1, 3), (keys[1], 2, 1)] {
+        let mut input = base.clone();
+        input[key] = json!(1);
+        check(input, m, p);
+    }
+    check(base, 2, 3);
+}
+
+#[test]
+fn fr_05_4_recall_after_restart_reports_and_preserves_invalid_candidate_config() {
+    let f = IdentityFrontend::new();
+    let path = f.state.join("config.json");
+    let mut invalid: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    invalid["procedure_candidate_limit"] = json!("2");
+    for bytes in [
+        serde_json::to_vec(&invalid).unwrap(),
+        br#"{"procedure_candidate_limit":"#.to_vec(),
+    ] {
+        f.runtime.shutdown();
+        std::fs::write(&path, &bytes).unwrap();
+        let (out, error) = f.call("recall", json!({"recall_for":"startup candidate evidence"}));
+        assert!(!out.status.success(), "{error}");
+        assert_eq!(error["code"], "invalid_configuration", "{error}");
+        assert!(error.get("candidate_counts").is_none(), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
 }

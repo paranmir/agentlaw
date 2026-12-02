@@ -246,6 +246,11 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+pub const DEFAULT_MEMORY_CANDIDATE_LIMIT: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(10).unwrap();
+pub const DEFAULT_PROCEDURE_CANDIDATE_LIMIT: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new(5).unwrap();
+
 pub struct StoreIdentity {
     pub root: PathBuf,
     pub local: PathBuf,
@@ -254,6 +259,8 @@ pub struct StoreIdentity {
     pub binding_id: String,
     pub history_limit: usize,
     pub response_limit: usize,
+    pub memory_candidate_limit: std::num::NonZeroU32,
+    pub procedure_candidate_limit: std::num::NonZeroU32,
     pub config_file: Option<PathBuf>,
 }
 /// Supplies the storage reader and optional local Git adapter for a read context.

@@ -64,6 +64,8 @@ impl SearchFixture {
             binding_id: "binding".into(),
             history_limit: 65_536,
             response_limit: 65_536,
+            memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+            procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
             config_file: None,
         };
         Self {

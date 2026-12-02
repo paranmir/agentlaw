@@ -40,6 +40,8 @@ fn snapshot(root: &Path, local: &Path) -> Arc<ConfigSnapshot> {
         user_id: "user".into(),
         history_response_limit_bytes: 8192,
         response_limit_bytes: 65536,
+        memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
     };
     let key = agentlaw_storage::binding_identity(root, local).unwrap();
     let reference = BindingRef::new(&key, &config.user_id);

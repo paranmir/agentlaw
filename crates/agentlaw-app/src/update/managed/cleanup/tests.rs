@@ -921,6 +921,8 @@ fn real_binding_index_fixture(root: &Path) -> (PathBuf, PathBuf) {
         binding_id: uuid::Uuid::new_v4().to_string(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: None,
     };
     let mut control = agentlaw_flows::control::ControlWriter::open(&local).unwrap();
@@ -934,6 +936,8 @@ fn real_binding_index_fixture(root: &Path) -> (PathBuf, PathBuf) {
             runtime_path: None,
             history_response_limit_bytes: 8192,
             response_limit_bytes: 65536,
+            memory_candidate_limit: identity.memory_candidate_limit,
+            procedure_candidate_limit: identity.procedure_candidate_limit,
         })
         .unwrap(),
     )

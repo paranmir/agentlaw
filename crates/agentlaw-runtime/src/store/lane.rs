@@ -221,6 +221,8 @@ impl MutationLane {
                         binding_id: identity.binding_id.clone(),
                         history_limit,
                         response_limit,
+                        memory_candidate_limit: identity.memory_candidate_limit,
+                        procedure_candidate_limit: identity.procedure_candidate_limit,
                         config_file: identity.config_file.clone(),
                     };
                     let mut ctx = LaneCtx {

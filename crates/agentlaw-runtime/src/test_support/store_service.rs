@@ -68,6 +68,8 @@ pub(crate) fn git_handle_in(store: &Store, binding_local: &Path) -> TestGitHandl
         binding_id: id(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: None,
     };
     let writer = agentlaw_flows::control::ControlWriter::open(&local).unwrap();
@@ -100,6 +102,8 @@ pub fn fixture() -> (tempfile::TempDir, StoreIdentity) {
         binding_id: id(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     (dir, identity)

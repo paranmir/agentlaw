@@ -1,7 +1,7 @@
 //! Pure argv parsing and information requests; no application resources here.
 
 use super::{
-    commands::{Cli, Command, HelpFormat, LearnedProcedureCommand},
+    commands::{Cli, Command, ConfigCommand, ConfigKey, HelpFormat, LearnedProcedureCommand},
     help,
 };
 use agentlaw_contracts::{DomainError, Result};
@@ -10,6 +10,9 @@ use clap::{
     CommandFactory, Parser,
 };
 use std::{error::Error as _, ffi::OsString};
+
+const INVALID_DELIVERY_SETTING: &str =
+    "Use a supported delivery setting and an integer byte count.";
 
 #[derive(Debug)]
 pub(crate) enum Parsed {
@@ -82,10 +85,7 @@ fn argument_error(error: &clap::Error, args: &[OsString]) -> DomainError {
     ) && path.iter().map(String::as_str).eq(["config", "set"])
     {
         return with_help(
-            DomainError::new(
-                "invalid_configuration",
-                "Use a supported delivery setting and an integer byte count.",
-            ),
+            DomainError::new("invalid_configuration", INVALID_DELIVERY_SETTING),
             &path,
         );
     }
@@ -137,6 +137,21 @@ fn error_message(kind: ErrorKind) -> &'static str {
 }
 
 fn validate(command: &Command) -> Result<()> {
+    if let Command::Config {
+        command: ConfigCommand::Set(args),
+    } = command
+    {
+        if matches!(
+            args.key,
+            ConfigKey::HistoryResponseLimitBytes | ConfigKey::ResponseLimitBytes
+        ) && args.value.parse::<usize>().is_err()
+        {
+            return Err(with_help(
+                DomainError::new("invalid_configuration", INVALID_DELIVERY_SETTING),
+                &["config".into(), "set".into()],
+            ));
+        }
+    }
     if let Command::LearnedProcedure {
         command: LearnedProcedureCommand::Search(args),
     } = command

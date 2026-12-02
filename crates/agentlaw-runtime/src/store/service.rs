@@ -131,6 +131,8 @@ impl StoreService {
             binding_id: self.identity.binding_id.clone(),
             history_limit: snapshot.config.history_response_limit_bytes,
             response_limit: snapshot.config.response_limit_bytes,
+            memory_candidate_limit: snapshot.config.memory_candidate_limit,
+            procedure_candidate_limit: snapshot.config.procedure_candidate_limit,
             config_file: self.identity.config_file.clone(),
         }
     }
@@ -567,6 +569,8 @@ impl StoreService {
             binding_id: identity.binding_id.clone(),
             history_limit: identity.history_limit,
             response_limit: identity.response_limit,
+            memory_candidate_limit: identity.memory_candidate_limit,
+            procedure_candidate_limit: identity.procedure_candidate_limit,
             config_file: identity.config_file.clone(),
         };
         let lane = MutationLane::start(lane_identity, store, writer)?;
@@ -680,6 +684,8 @@ impl StoreService {
             binding_id: self.identity.binding_id.clone(),
             history_limit: snapshot.config.history_response_limit_bytes,
             response_limit: snapshot.config.response_limit_bytes,
+            memory_candidate_limit: snapshot.config.memory_candidate_limit,
+            procedure_candidate_limit: snapshot.config.procedure_candidate_limit,
             config_file: self.identity.config_file.clone(),
         })
     }

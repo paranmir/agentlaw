@@ -11,6 +11,8 @@ fn snapshot(base: &std::path::Path, name: &str) -> Arc<ConfigSnapshot> {
         history_response_limit_bytes: 8192,
         runtime_path: None,
         response_limit_bytes: 65536,
+        memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
     };
     let reference = BindingRef::new(&key, &config.user_id);
     Arc::new(ConfigSnapshot {

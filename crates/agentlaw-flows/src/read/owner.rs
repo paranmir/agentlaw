@@ -5,6 +5,9 @@ use crate::semantic::{QueryVector, SemanticCoverage, SemanticError, SemanticQuer
 use agentlaw_search::{Hit, ScopeFilter};
 use agentlaw_storage::catalog::{self, Catalog, State};
 
+mod response;
+use response::{fit_response, RelatedOmissions};
+
 struct IndexedSearch {
     queries: BTreeMap<String, Discovery>,
 }
@@ -1019,6 +1022,8 @@ fn recall_scoped(
                 .into_iter()
                 .map(|(_, id)| id),
         );
+        // The handoff's links and work targets also contribute to the omission count.
+        previews.extend(active_tasks.iter().cloned());
         let preview_heads = exact.heads(&previews.iter().cloned().collect::<Vec<_>>())?;
         let mut procedure_ids: BTreeSet<String> = request
             .procedure_ids
@@ -1420,6 +1425,11 @@ fn recall_scoped(
         for hit in &found.hits {
             check_recall(ctx.request)?;
             if let Some(state) = snapshot.current(&hit.memory_id)? {
+                if weak_recall_hit(found, &hit.memory_id) {
+                    weak.insert(state.resolved_id.clone());
+                } else {
+                    strong.insert(state.resolved_id.clone());
+                }
                 for head in state
                     .heads
                     .iter()
@@ -1452,21 +1462,6 @@ fn recall_scoped(
                         });
                     }
                 }
-            }
-            let lex = found
-                .lexical
-                .iter()
-                .find(|h| h.memory_id == hit.memory_id)
-                .map_or(0.0, |h| h.score);
-            let sem = found
-                .vector
-                .iter()
-                .find(|h| h.memory_id == hit.memory_id)
-                .map_or(0.0, |h| h.score);
-            if lex < 0.90 && sem < 0.92 {
-                weak.insert(hit.memory_id.clone());
-            } else {
-                strong.insert(hit.memory_id.clone());
             }
         }
         let mut diagnostics = Vec::new();
@@ -1579,6 +1574,38 @@ fn recall_scoped(
             protected.insert(state.resolved_id);
         }
     }
+    let related = if request.recall_for.is_some() {
+        Some(RelatedOmissions::new(
+            &snapshot.states,
+            &context,
+            &assembled,
+            ctx.request,
+        )?)
+    } else {
+        None
+    };
+    weak.retain(|id| !strong.contains(id));
+    let active_count = assembled
+        .candidates
+        .partition_point(|candidate| active_tasks.binary_search(&candidate.memory_id).is_ok());
+    assembled.candidates[active_count..].sort_by_cached_key(|candidate| {
+        let id = &candidate.memory_id;
+        let closed = snapshot.states.get(id).is_some_and(|state| {
+            let mut heads = state
+                .heads
+                .iter()
+                .filter(|head| scope_matches(&head.applicability, &context))
+                .peekable();
+            heads.peek().is_some() && heads.all(|head| head.in_working_set == Some(false))
+        });
+        (weak.contains(id), closed)
+    });
+    assembled.candidates.truncate(
+        request
+            .memory_candidate_limit
+            .unwrap_or(ctx.identity.memory_candidate_limit.get()) as usize,
+    );
+
     let mut rules: Vec<(Applicability, Vec<Value>)> = Vec::new();
     if request.recall_for.is_some() {
         assembled.memories.retain(|memory| {
@@ -1633,8 +1660,7 @@ fn recall_scoped(
         result["semantic_complete"] = json!(false);
     }
     if request.include_active_tasks == Some(true) {
-        let mut active = Vec::new();
-        let mut ordinary = Vec::new();
+        let mut rows = Vec::new();
         for candidate in result["candidates"].as_array().cloned().unwrap_or_default() {
             check_recall(ctx.request)?;
             let id = candidate["memory_id"].as_str().unwrap_or("");
@@ -1645,16 +1671,15 @@ fn recall_scoped(
                 }) {
                     let [objective, current_position, resume_point] =
                         snapshot.streaming.task_sections(&head.what_to_remember)?;
-                    active.push(json!({"memory_id":id,"objective":objective,"current_position":current_position,"resume_point":resume_point,"retrieval_paths":candidate["retrieval_paths"]}));
+                    rows.push(json!({"memory_id":id,"objective":objective,"current_position":current_position,"resume_point":resume_point,"retrieval_paths":candidate["retrieval_paths"]}));
                     task = true;
                 }
             }
             if !task {
-                ordinary.push(candidate);
+                rows.push(candidate);
             }
         }
-        active.extend(ordinary);
-        result["candidates"] = json!(active);
+        result["candidates"] = json!(rows);
     }
     let exact_ids: BTreeSet<_> = request
         .procedure_ids
@@ -1687,17 +1712,38 @@ fn recall_scoped(
         }
     }
     let required_procedure_count = output.len();
+    let mut weak_procedures = BTreeSet::new();
+    let mut strong_procedures = BTreeSet::new();
+    for found in proc_search.values() {
+        for hit in &found.hits {
+            let Some(id) = hit.memory_id.strip_prefix("procedure/") else {
+                continue;
+            };
+            if weak_recall_hit(found, &hit.memory_id) {
+                weak_procedures.insert(id);
+            } else {
+                strong_procedures.insert(id);
+            }
+        }
+    }
+    weak_procedures.retain(|id| !strong_procedures.contains(id));
     if request.recall_for.is_some() {
-        let ids: Vec<_> = procedures
+        let mut ids: Vec<_> = procedures
             .1
             .iter()
             .filter(|id| !exact_ids.contains(*id) && Some(*id) != procedures.2.as_ref())
             .collect();
+        ids.sort_by_key(|id| weak_procedures.contains(id.as_str()));
         let matched = ids.len();
-        let limit = request.procedure_candidate_limit.unwrap_or(5) as usize;
+        let limit = request
+            .procedure_candidate_limit
+            .unwrap_or(ctx.identity.procedure_candidate_limit.get()) as usize;
         let mut shown = 0;
         let mut unreconciled = Vec::new();
-        for id in ids.into_iter().take(limit) {
+        for id in ids {
+            if shown == limit {
+                break;
+            }
             if let Some(unit) = snapshot
                 .units
                 .iter()
@@ -1741,7 +1787,6 @@ fn recall_scoped(
         }
         result["missing_ids"]["procedure_ids"] = json!(missing);
     }
-    weak.retain(|id| !strong.contains(id));
     let displayed: Vec<String> = result["candidates"]
         .as_array()
         .into_iter()
@@ -1749,32 +1794,9 @@ fn recall_scoped(
         .filter_map(|c| c["memory_id"].as_str())
         .filter(|id| weak.contains(*id))
         .map(str::to_owned)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
-    let mut weak_procedures = BTreeSet::new();
-    let mut strong_procedures = BTreeSet::new();
-    for found in proc_search.values() {
-        for hit in &found.hits {
-            let Some(id) = hit.memory_id.strip_prefix("procedure/") else {
-                continue;
-            };
-            let lex = found
-                .lexical
-                .iter()
-                .find(|h| h.memory_id == hit.memory_id)
-                .map_or(0.0, |h| h.score);
-            let sem = found
-                .vector
-                .iter()
-                .find(|h| h.memory_id == hit.memory_id)
-                .map_or(0.0, |h| h.score);
-            if lex < 0.90 && sem < 0.92 {
-                weak_procedures.insert(id.to_owned());
-            } else {
-                strong_procedures.insert(id.to_owned());
-            }
-        }
-    }
-    weak_procedures.retain(|id| !strong_procedures.contains(id));
     let displayed_procedures: BTreeSet<_> = result["learned_procedures"]
         .as_array()
         .into_iter()
@@ -1806,6 +1828,7 @@ fn recall_scoped(
         required_procedure_count,
         outer,
         &delivered_tasks,
+        related.as_ref(),
     )
 }
 
@@ -1838,191 +1861,13 @@ fn acquired_task_sections(
     }
 }
 
-fn update_candidate_diagnostics(value: &mut Value, original: &Value, required: usize) {
-    let memory_ids: BTreeSet<String> = value["candidates"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c["memory_id"].as_str().map(str::to_owned))
-        .collect();
-    let procedure_ids: BTreeSet<String> = value["learned_procedures"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .skip(required)
-        .filter_map(|c| c["procedure_id"].as_str().map(str::to_owned))
-        .collect();
-    if let Some(originals) = original["diagnostics"].as_array() {
-        if value.get("diagnostics").is_none() {
-            value["diagnostics"] = json!([]);
-        }
-        let diagnostics = value["diagnostics"].as_array_mut().unwrap();
-        diagnostics.retain(|d| {
-            d["code"] != "weak_retrieval_match"
-                && d["code"] != "procedure_head_reconciliation_required"
-        });
-        for diagnostic in originals.iter().filter(|d| {
-            d["code"] == "weak_retrieval_match"
-                || d["code"] == "procedure_head_reconciliation_required"
-        }) {
-            let mut diagnostic = diagnostic.clone();
-            if let Some(ids) = diagnostic
-                .get_mut("memory_ids")
-                .and_then(Value::as_array_mut)
-            {
-                ids.retain(|id| id.as_str().is_some_and(|id| memory_ids.contains(id)));
-            }
-            if let Some(ids) = diagnostic
-                .get_mut("procedure_ids")
-                .and_then(Value::as_array_mut)
-            {
-                ids.retain(|id| id.as_str().is_some_and(|id| procedure_ids.contains(id)));
-            }
-            if diagnostic["memory_ids"]
-                .as_array()
-                .is_some_and(|ids| !ids.is_empty())
-                || diagnostic["procedure_ids"]
-                    .as_array()
-                    .is_some_and(|ids| !ids.is_empty())
-            {
-                diagnostics.push(diagnostic);
-            }
-        }
-    }
-}
-
-fn recall_file_error(error: DomainError, delivered_tasks: &BTreeSet<String>) -> DomainError {
-    let next_action = "Check that the response-artifact directory exists or can be created, is writable, and has available space. Then repeat the original recall.";
-    let error = error.with_next_action(next_action);
-    if delivered_tasks.is_empty() {
-        return error;
-    }
-    let details: Vec<_> = delivered_tasks
-        .iter()
-        .map(|id| {
-            json!({
-                "memory_id": id,
-                "reason": error.message,
-                "next_action": next_action
-            })
-        })
-        .collect();
-    error.with_details(json!(details))
-}
-
-fn fit_response(
-    ctx: &ReadCtx<'_>,
-    streaming: &streaming::StreamedSelection,
-    value: Value,
-    required_procedure_count: usize,
-    outer: Option<&Value>,
-    delivered_tasks: &BTreeSet<String>,
-) -> RecallResult<Value> {
-    let limit = ctx.identity.response_limit.min(256 * 1024 * 1024);
-    let wrap = |partial: &Value| {
-        if let Some(mut result) = outer.cloned() {
-            result["partial_recall"] = partial.clone();
-            result
-        } else {
-            partial.clone()
-        }
+fn weak_recall_hit(found: &Found, id: &str) -> bool {
+    let score = |hits: &[Hit]| {
+        hits.iter()
+            .find(|hit| hit.memory_id == id)
+            .map_or(0.0, |hit| hit.score)
     };
-    if streaming.serialized_size(&wrap(&value), ctx.request)? <= limit {
-        return streaming.inline(&wrap(&value), ctx.request);
-    }
-    let config_file = ctx
-        .identity
-        .config_file
-        .as_ref()
-        .map(|path| json!(path))
-        .unwrap_or_else(|| {
-            json!("Use agentlaw config path to obtain the installation configuration file.")
-        });
-    let candidates = value["candidates"].as_array().cloned().unwrap_or_default();
-    let procedures = value["learned_procedures"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let required = required_procedure_count.min(procedures.len());
-    let user_notice = if !candidates.is_empty() || procedures.len() > required {
-        "The result exceeds the configured response size. Refine the search or change the displayed candidate count with memory_candidate_limit or procedure_candidate_limit."
-    } else {
-        "The result exceeds the configured response size."
-    };
-    let notice = json!({"applied_bytes":limit,"config_key":"response_limit_bytes","config_file":config_file,"user_notice":user_notice});
-    let mut base = value.clone();
-    base["response_limit"] = notice.clone();
-    base["candidates"] = json!([]);
-    base["learned_procedures"] = json!(procedures[..required]);
-    if base.get("candidate_counts").is_some() {
-        base["candidate_counts"]["memories"]["shown"] = json!(0);
-        base["candidate_counts"]["learned_procedures"]["shown"] = json!(0);
-    }
-    update_candidate_diagnostics(&mut base, &value, required);
-    if streaming.serialized_size(&wrap(&base), ctx.request)? > limit {
-        let mut complete = wrap(&value);
-        complete["response_limit"] = notice;
-        return streaming
-            .finish_recall(&complete, &ctx.identity.local, ctx.request)
-            .map_err(|failure| match failure {
-                RecallFailure::DeliveryFailed(error) => {
-                    RecallFailure::DeliveryFailed(recall_file_error(error, delivered_tasks))
-                }
-                other => other,
-            });
-    }
-    let mut memory_groups: Vec<Vec<Value>> = Vec::new();
-    for candidate in candidates {
-        if memory_groups
-            .last()
-            .and_then(|group| group.first())
-            .is_some_and(|previous| previous["memory_id"] == candidate["memory_id"])
-        {
-            memory_groups.last_mut().unwrap().push(candidate);
-        } else {
-            memory_groups.push(vec![candidate]);
-        }
-    }
-    let mut shown_memories = 0;
-    for group in memory_groups {
-        check_recall(ctx.request)?;
-        let mut trial = base.clone();
-        trial["candidates"].as_array_mut().unwrap().extend(group);
-        trial["candidate_counts"]["memories"]["shown"] = json!(shown_memories + 1);
-        update_candidate_diagnostics(&mut trial, &value, required);
-        if streaming.serialized_size(&wrap(&trial), ctx.request)? <= limit {
-            base = trial;
-            shown_memories += 1;
-        }
-    }
-    let mut groups: Vec<Vec<Value>> = Vec::new();
-    for candidate in procedures.into_iter().skip(required) {
-        if groups
-            .last()
-            .and_then(|group| group.first())
-            .is_some_and(|previous| previous["procedure_id"] == candidate["procedure_id"])
-        {
-            groups.last_mut().unwrap().push(candidate);
-        } else {
-            groups.push(vec![candidate]);
-        }
-    }
-    let mut shown_procedures = 0;
-    for group in groups {
-        check_recall(ctx.request)?;
-        let mut trial = base.clone();
-        trial["learned_procedures"]
-            .as_array_mut()
-            .unwrap()
-            .extend(group);
-        trial["candidate_counts"]["learned_procedures"]["shown"] = json!(shown_procedures + 1);
-        update_candidate_diagnostics(&mut trial, &value, required);
-        if streaming.serialized_size(&wrap(&trial), ctx.request)? <= limit {
-            base = trial;
-            shown_procedures += 1;
-        }
-    }
-    streaming.inline(&wrap(&base), ctx.request)
+    score(&found.lexical) < 0.90 && score(&found.vector) < 0.92
 }
 
 fn restore_procedure_versions(value: &mut Value, streaming: &streaming::StreamedSelection) {
