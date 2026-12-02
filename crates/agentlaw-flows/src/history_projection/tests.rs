@@ -451,6 +451,8 @@ fn semantic_candidates_use_the_acquired_change_id_and_epoch() {
         binding_id: "binding".into(),
         history_limit: 65536,
         response_limit: 65536,
+        memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     let mut ordered = changes.clone();
@@ -569,6 +571,8 @@ fn owned_history_uses_memory_and_reports_unavailable_semantics() {
         binding_id: "binding".into(),
         history_limit: 65536,
         response_limit: 65536,
+        memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     for offer in [
@@ -681,6 +685,8 @@ fn owned_history_uses_memory_and_reports_unavailable_semantics() {
         machine_id: identity.machine_id.clone(),
         binding_id: identity.binding_id.clone(),
         response_limit: identity.response_limit,
+        memory_candidate_limit: identity.memory_candidate_limit,
+        procedure_candidate_limit: identity.procedure_candidate_limit,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     let busy = ReadyHistory {
@@ -843,6 +849,8 @@ fn memory_and_file_workspace_artifacts_share_guidance_and_complete_content() {
             binding_id: "binding".into(),
             history_limit: 128,
             response_limit: 128,
+            memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+            procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
             config_file: Some(std::path::PathBuf::from("test-config.json")),
         };
         let ports = UnavailableHistory(crate::semantic::OfferResult::Accepted);
@@ -948,6 +956,8 @@ fn oversized_acquired_history_uses_a_removed_temporary_workspace() {
         binding_id: "binding".into(),
         history_limit: 128 * 1024 * 1024,
         response_limit: 128 * 1024 * 1024,
+        memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     let ports = UnavailableHistory(crate::semantic::OfferResult::Accepted);
@@ -1018,6 +1028,8 @@ fn serialized_response_below_budget_is_file_delivered_when_assembly_would_exceed
         binding_id: "binding".into(),
         history_limit: 128 * 1024 * 1024,
         response_limit: 128 * 1024 * 1024,
+        memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     let ports = UnavailableHistory(crate::semantic::OfferResult::Accepted);
@@ -1068,6 +1080,8 @@ fn read_history(
         binding_id: uuid::Uuid::new_v4().to_string(),
         history_limit: limit,
         response_limit: usize::MAX,
+        memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: None,
     };
     let _writer = crate::control::ControlWriter::open(local)?;
@@ -1182,6 +1196,8 @@ fn long_history_query_diagnostics(ready: bool, partial: bool) {
         binding_id: "binding".into(),
         history_limit: 65536,
         response_limit: 65536,
+        memory_candidate_limit: crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: crate::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: None,
     };
     let requested = source.read_snapshot().unwrap().position().clone();

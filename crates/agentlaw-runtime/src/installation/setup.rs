@@ -3,6 +3,7 @@ use super::registry::{ConfigRegistry, ConfigSnapshot, ConfigState};
 use super::{config, machine};
 use crate::protocol::{BindingRef, SetupCommand};
 use agentlaw_contracts::{DomainError, Result};
+use agentlaw_flows::store::{DEFAULT_MEMORY_CANDIDATE_LIMIT, DEFAULT_PROCEDURE_CANDIDATE_LIMIT};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::{fs, path::Path};
@@ -126,6 +127,14 @@ pub fn connect_prepared(
             .as_ref()
             .map(|c| c.response_limit_bytes)
             .unwrap_or_else(config::default_response_limit),
+        memory_candidate_limit: previous
+            .as_ref()
+            .map_or(DEFAULT_MEMORY_CANDIDATE_LIMIT, |c| c.memory_candidate_limit),
+        procedure_candidate_limit: previous
+            .as_ref()
+            .map_or(DEFAULT_PROCEDURE_CANDIDATE_LIMIT, |c| {
+                c.procedure_candidate_limit
+            }),
     };
     let key = agentlaw_storage::binding_identity(&source, &next.runtime_root(state))
         .map_err(|e| DomainError::new("store_unavailable", e.to_string()))?;
@@ -153,7 +162,7 @@ pub fn connect_prepared(
 pub fn command(state: &Path, registry: &ConfigRegistry, command: SetupCommand) -> Result<Value> {
     match command {
         SetupCommand::ConfigSet { key, value } => {
-            let number = config::validate_limit(&key, &value)?;
+            let update = config::LimitUpdate::parse(&key, &value)?;
             let current = match registry.current() {
                 ConfigState::Ready(snapshot) => snapshot,
                 ConfigState::Missing => {
@@ -165,11 +174,7 @@ pub fn command(state: &Path, registry: &ConfigRegistry, command: SetupCommand) -
                 ConfigState::Invalid(failure) => return Err(failure.into_domain()),
             };
             let mut next = current.config.clone();
-            if key == "history.response_limit_bytes" {
-                next.history_response_limit_bytes = number;
-            } else {
-                next.response_limit_bytes = number;
-            }
+            update.apply(&mut next);
             let lock = fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -186,7 +191,7 @@ pub fn command(state: &Path, registry: &ConfigRegistry, command: SetupCommand) -
                 config: next,
             })));
             Ok(
-                json!({"key":key,"value":number,"applies":"next_request","config_path":state.join("config.json")}),
+                json!({"key":key,"value":update.value(),"applies":"next_request","config_path":state.join("config.json")}),
             )
         }
         SetupCommand::MachineName { value } => {

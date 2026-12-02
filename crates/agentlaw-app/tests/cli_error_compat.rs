@@ -271,3 +271,24 @@ fn config_get_unknown_key_remains_argument_error() {
         "An argument value is invalid. Use 'agentlaw config get --help' for help.",
     );
 }
+
+#[test]
+fn fr_05_4_config_set_rejects_invalid_candidate_counts_with_count_guidance() {
+    let home = HostileHome::new(false);
+    for key in ["memory_candidate_limit", "procedure_candidate_limit"] {
+        for value in ["0", "-1", "1.5", "4294967296"] {
+            let output = home.run(&["config", "set", key, value]);
+            let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(output.status.code(), Some(2), "{key}={value}: {error}");
+            assert_eq!(
+                error["code"], "invalid_configuration",
+                "{key}={value}: {error}"
+            );
+            let guidance = format!("{} {}", error["message"], error["next_action"]).to_lowercase();
+            assert!(
+                guidance.contains("candidate") && guidance.contains("count"),
+                "{key}={value}: {error}"
+            );
+        }
+    }
+}

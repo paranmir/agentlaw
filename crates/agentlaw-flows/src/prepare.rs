@@ -176,6 +176,8 @@ impl Preparation for ReadPreparation<'_, '_, '_> {
             binding_id: id.binding_id.clone(),
             history_limit: id.history_limit,
             response_limit: id.response_limit,
+            memory_candidate_limit: id.memory_candidate_limit,
+            procedure_candidate_limit: id.procedure_candidate_limit,
             config_file: id.config_file.clone(),
         }
     }

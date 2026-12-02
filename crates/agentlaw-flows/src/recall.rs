@@ -106,6 +106,13 @@ pub fn recall(
         });
         deliver_task_handoff(&mut response, id, sections);
     }
+    if let Some(counts) = &mut response.candidate_counts {
+        response.candidates.truncate(
+            r.memory_candidate_limit
+                .unwrap_or(crate::store::DEFAULT_MEMORY_CANDIDATE_LIMIT.get()) as usize,
+        );
+        counts.memories.shown = response.candidates.len();
+    }
     finalize_recall_guidance(&mut response);
     Ok(response)
 }
@@ -280,8 +287,8 @@ pub(crate) fn recall_with_control(
                 ));
             }
             let inventory = source.inventory()?;
-            let mut tasks = BTreeSet::new();
-            for state in inventory {
+            let mut tasks = BTreeMap::new();
+            for (position, state) in inventory.into_iter().enumerate() {
                 if let Some(control) = control {
                     control.check()?;
                 }
@@ -293,7 +300,7 @@ pub(crate) fn recall_with_control(
                         selected.insert(state.resolved_id.clone());
                     }
                     if r.include_active_tasks == Some(true) && head.in_working_set == Some(true) {
-                        tasks.insert(state.resolved_id.clone());
+                        tasks.entry(state.resolved_id.clone()).or_insert(position);
                         add_candidate(
                             &mut response.candidates,
                             &mut candidate_positions,
@@ -343,9 +350,15 @@ pub(crate) fn recall_with_control(
                 }
             }
             if r.include_active_tasks == Some(true) {
+                response.candidates.sort_by_key(|candidate| {
+                    tasks
+                        .get(&candidate.memory_id)
+                        .copied()
+                        .unwrap_or(usize::MAX)
+                });
                 let tasks = known_active_tasks
                     .map(<[String]>::to_vec)
-                    .unwrap_or_else(|| tasks.into_iter().collect());
+                    .unwrap_or_else(|| tasks.into_keys().collect());
                 response.active_task_count = Some(tasks.len());
                 sole_task = match tasks.as_slice() {
                     [id] => Some(id.clone()),
@@ -416,18 +429,7 @@ pub(crate) fn recall_with_control(
         .candidates
         .retain(|c| !visited.contains(&c.memory_id) && sole_task.as_ref() != Some(&c.memory_id));
     if r.recall_for.is_some() {
-        if r.include_active_tasks == Some(true) {
-            response.candidates.sort_by_key(|candidate| {
-                !candidate
-                    .retrieval_paths
-                    .iter()
-                    .any(|path| path.via.iter().any(|via| via == "active_task"))
-            });
-        }
         let matched = response.candidates.len();
-        response
-            .candidates
-            .truncate(r.memory_candidate_limit.unwrap_or(10) as usize);
         for candidate in &mut response.candidates {
             candidate.retrieval_paths =
                 group_retrieval_paths(std::mem::take(&mut candidate.retrieval_paths));

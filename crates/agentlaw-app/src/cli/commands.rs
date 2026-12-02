@@ -289,9 +289,9 @@ impl TypedValueParser for HarnessNameParser {
 pub(crate) enum ConfigCommand {
     /// Print the selected installation's configuration path.
     Path,
-    /// Read a delivery setting.
+    /// Read a delivery or recall candidate setting.
     Get(ConfigGetArgs),
-    /// Change a delivery setting after domain validation.
+    /// Change a delivery or recall candidate setting.
     Set(ConfigSetArgs),
 }
 
@@ -305,9 +305,9 @@ pub(crate) struct ConfigGetArgs {
 pub(crate) struct ConfigSetArgs {
     #[arg(value_enum)]
     pub key: ConfigKey,
-    /// Byte count; the setting's supported range is checked by configuration.
-    #[arg(value_name = "BYTES")]
-    pub value: usize,
+    /// Integer byte count or candidate count, depending on the setting.
+    #[arg(value_name = "VALUE", allow_negative_numbers = true)]
+    pub value: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -316,6 +316,10 @@ pub(crate) enum ConfigKey {
     HistoryResponseLimitBytes,
     #[value(name = "response_limit_bytes")]
     ResponseLimitBytes,
+    #[value(name = "memory_candidate_limit")]
+    MemoryCandidateLimit,
+    #[value(name = "procedure_candidate_limit")]
+    ProcedureCandidateLimit,
 }
 
 impl ConfigKey {
@@ -323,6 +327,8 @@ impl ConfigKey {
         match self {
             Self::HistoryResponseLimitBytes => "history.response_limit_bytes",
             Self::ResponseLimitBytes => "response_limit_bytes",
+            Self::MemoryCandidateLimit => "memory_candidate_limit",
+            Self::ProcedureCandidateLimit => "procedure_candidate_limit",
         }
     }
 }

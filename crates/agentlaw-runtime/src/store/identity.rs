@@ -171,6 +171,8 @@ pub fn resolve(installation: &Path, snapshot: &ConfigSnapshot) -> RuntimeResult<
         binding_id,
         history_limit: snapshot.config.history_response_limit_bytes,
         response_limit: snapshot.config.response_limit_bytes,
+        memory_candidate_limit: snapshot.config.memory_candidate_limit,
+        procedure_candidate_limit: snapshot.config.procedure_candidate_limit,
         config_file: Some(
             std::path::absolute(installation.join("config.json"))
                 .map_err(|e| RuntimeError::StoreUnavailable(e.to_string()))?,

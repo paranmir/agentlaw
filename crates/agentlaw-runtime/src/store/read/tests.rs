@@ -75,6 +75,8 @@ impl Fixture {
             binding_id: binding_id.clone(),
             history_limit: 8192,
             response_limit: limit,
+            memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+            procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
             config_file: Some(std::path::PathBuf::from("test-config.json")),
         };
         Self {
@@ -2313,6 +2315,8 @@ impl Fixture {
             binding_id: self.identity.binding_id.clone(),
             history_limit: self.identity.history_limit,
             response_limit: 65536,
+            memory_candidate_limit: self.identity.memory_candidate_limit,
+            procedure_candidate_limit: self.identity.procedure_candidate_limit,
             config_file: self.identity.config_file.clone(),
         };
         let deps = crate::test_support::store_service::deps(self.dir.path());
@@ -3226,4 +3230,717 @@ fn published_redirect_counts_as_a_distinct_prefix_candidate() {
         prefix["memories"][0]["current_heads"][0]["what_to_remember"],
         "Verify deployment and manifest together."
     );
+}
+
+fn publish_recall_procedure(f: &Fixture, clue: &str, name: &str) {
+    f.store
+        .publish(
+            &Fixture::id(),
+            vec![Mutation {
+                unit: CurrentUnit {
+                    entity_id: Fixture::id(),
+                    entity_type: "learned_procedure".into(),
+                    state: UnitState::Live {
+                        heads: vec![Head {
+                            metadata: json!({"change_id":Fixture::id(),"applicability":{"scope":"user"},"origin":{"machine_id":f.identity.machine_id,"user_id":"user"},"recorded_at_ms":0,"name":name,"use_when":clue,"evidence_memory_ids":[]}),
+                            body: "Follow the documented steps.".into(),
+                        }],
+                    },
+                },
+                expected_versions: vec![],
+                evidence: "Observed procedure".into(),
+            }],
+        )
+        .unwrap();
+}
+
+#[test]
+fn fr_05_3_recall_fits_complete_candidates_at_the_serialized_boundary() {
+    const GOAL: usize = 32 * 1024;
+    let f = Fixture::new(64 * 1024);
+    f.semantic.set_model(FakeModel::Loading);
+    let control = RequestControl::default();
+    let rule = Fixture::id();
+    let base = "Keep the original \"규칙\" intact.\n";
+    f.publish(&rule, base, true, json!([]), vec![]);
+    for _ in 0..2 {
+        f.publish(
+            &Fixture::id(),
+            "budgetneedle evidence",
+            false,
+            json!([]),
+            vec![],
+        );
+        publish_recall_procedure(&f, "budgetneedle", &"Procedure ".repeat(40));
+    }
+    let request = json!({"recall_for":"budgetneedle","memory_candidate_limit":1,"procedure_candidate_limit":1});
+    let clock_width = |result: &Value| result["current_time"].as_str().unwrap().len();
+    let small = (0..4)
+        .map(|_| f.query(request.clone(), &control).unwrap())
+        .max_by_key(&clock_width)
+        .unwrap();
+    let counts = &small["candidate_counts"];
+    assert_eq!(counts["memories"], json!({"matched":2,"shown":1}));
+    assert_eq!(counts["learned_procedures"], json!({"matched":2,"shown":1}));
+    let padding = GOAL
+        .checked_sub(serde_json::to_vec(&small).unwrap().len())
+        .unwrap();
+
+    for extra in [0, 1] {
+        let version = f.store.read_current(&rule).unwrap().references().unwrap()[0]
+            .observed_version
+            .clone();
+        let body = format!("{base}{}", "x".repeat(padding + extra));
+        f.publish(&rule, &body, true, json!([]), vec![version]);
+        // The clock may serialize a different number of fractional-second digits.
+        let response = (0..16)
+            .map(|_| f.query(request.clone(), &control).unwrap())
+            .find(|result| clock_width(result) == clock_width(&small))
+            .expect("a recall with the same serialized clock width as the calibration response");
+        let size = serde_json::to_vec(&response).unwrap().len();
+        assert_eq!(response["rules"][0]["items"][0]["what_to_remember"], body);
+        assert_eq!(response["candidates"], small["candidates"]);
+        assert_eq!(response["candidate_counts"]["memories"], counts["memories"]);
+        if extra == 0 {
+            assert_eq!(size, GOAL);
+            assert_eq!(response["learned_procedures"], small["learned_procedures"]);
+            assert_eq!(
+                response["candidate_counts"]["learned_procedures"],
+                counts["learned_procedures"]
+            );
+        } else {
+            assert!(size <= GOAL, "serialized response: {size} bytes");
+            assert_eq!(
+                response["candidate_counts"]["learned_procedures"],
+                json!({"matched":2,"shown":0})
+            );
+            assert_eq!(
+                response["learned_procedures"]
+                    .as_array()
+                    .map_or(0, Vec::len),
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn fr_05_3_required_rule_over_goal_stays_inline_until_transport_limit() {
+    let mut f = Fixture::new(64 * 1024);
+    f.semantic.set_model(FakeModel::Loading);
+    let rule = Fixture::id();
+    let body = "한글 \"rule\"\\\n".repeat(2300);
+    f.publish(&rule, &body, true, json!([]), vec![]);
+    let reference = json!(f.store.read_current(&rule).unwrap().references().unwrap()[0]);
+    let request = json!({"recall_for":"unmatchedneedle","memory_ids":[rule]});
+    let control = RequestControl::default();
+    let inline = f.query(request.clone(), &control).unwrap();
+    assert!(inline.get("artifact").is_none(), "{inline}");
+    let size = serde_json::to_vec(&inline).unwrap().len();
+    assert!(
+        size > 32 * 1024 && size <= f.identity.response_limit,
+        "{size}"
+    );
+    let head = &inline["memories"][0]["current_heads"][0];
+    assert_eq!(head["what_to_remember"], body);
+    assert_eq!(head["memory_ref"], reference);
+
+    f.identity.response_limit = 32 * 1024;
+    let envelope = f.query(request, &control).unwrap();
+    assert_eq!(envelope["code"], "complete_content_in_file");
+    assert_eq!(envelope["content_read"], false);
+    let file: Value = serde_json::from_reader(
+        std::fs::File::open(envelope["artifact"]["path"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(file["memories"], inline["memories"]);
+}
+
+#[test]
+fn fr_05_4_one_limits_only_its_own_kind_and_omission_uses_defaults() {
+    let f = Fixture::new(64 * 1024);
+    f.semantic.set_model(FakeModel::Loading);
+    let rule = Fixture::id();
+    let rule_body = "Read this complete standing rule.";
+    f.publish(&rule, rule_body, true, json!([]), vec![]);
+    for _ in 0..11 {
+        f.publish(
+            &Fixture::id(),
+            "limitneedle evidence",
+            false,
+            json!([]),
+            vec![],
+        );
+    }
+    for _ in 0..6 {
+        publish_recall_procedure(&f, "limitneedle", "Check the evidence");
+    }
+
+    let request = json!({"recall_for":"limitneedle"});
+    for field in ["memory_candidate_limit", "procedure_candidate_limit"] {
+        for invalid in [0, -1] {
+            let mut input = request.clone();
+            input[field] = json!(invalid);
+            let call = json!({"action":"recall","recall":input});
+            let error = agentlaw_flows::parse_request(&call.to_string()).unwrap_err();
+            assert_eq!(error.code, "invalid_input");
+            let details = error.details.as_ref().unwrap();
+            assert_eq!(details[0]["path"], format!("/recall/{field}"));
+            assert_eq!(details[0]["provided_value"], invalid);
+        }
+    }
+    for (field, memory_shown, procedure_shown) in [
+        (None, 10, 5),
+        (Some("memory_candidate_limit"), 1, 5),
+        (Some("procedure_candidate_limit"), 10, 1),
+    ] {
+        let mut input = request.clone();
+        if let Some(field) = field {
+            input[field] = json!(1);
+        }
+        let call = json!({"action":"recall","recall":input});
+        agentlaw_flows::parse_request(&call.to_string()).unwrap();
+        let result = f.query(input, &RequestControl::default()).unwrap();
+        assert_eq!(
+            result["rules"][0]["items"][0],
+            json!({"memory_id":rule,"what_to_remember":rule_body})
+        );
+        assert_eq!(
+            result["candidate_counts"],
+            json!({"memories":{"matched":11,"shown":memory_shown},
+                   "learned_procedures":{"matched":6,"shown":procedure_shown}})
+        );
+        assert_eq!(
+            result["candidates"].as_array().map_or(0, Vec::len),
+            memory_shown
+        );
+        assert_eq!(
+            result["learned_procedures"].as_array().map_or(0, Vec::len),
+            procedure_shown
+        );
+    }
+}
+
+fn recall_test_project(f: &Fixture) -> (PathBuf, String) {
+    let folder = f.dir.path().join("release-project");
+    std::fs::create_dir(&folder).unwrap();
+    let command = json!({"action":"connect_project_memory","connect_project_memory":{
+        "project_path":folder,"intent":"create","project_name":"Release evidence"
+    }});
+    let connected = f
+        .call(agentlaw_flows::parse_request(&command.to_string()).unwrap())
+        .unwrap();
+    let project = connected["project_connection"]["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (folder, project)
+}
+
+#[test]
+fn fr_05_4_related_omissions_count_unique_memory_ids_only_in_discovery() {
+    let f = Fixture::new(64 * 1024);
+    f.semantic.set_model(FakeModel::Loading);
+    let (folder, project) = recall_test_project(&f);
+    let rule = Fixture::id();
+    let shown = "00000000-0000-4000-8000-000000000001";
+    let outgoing = Fixture::id();
+    let target =
+        json!([{"project_id":project,"path":"src/recall.rs","kind":"file","reading":"related"}]);
+    let publish = |id: &str, body: &str, is_rule, relations: Value, work_targets: Value| {
+        f.store.publish(
+            &Fixture::id(),
+            vec![Mutation {
+                unit: CurrentUnit {
+                    entity_id: id.into(),
+                    entity_type: "memory".into(),
+                    state: UnitState::Live { heads: vec![Head {
+                        metadata: json!({"change_id":Fixture::id(),"applicability":{"scope":"project","project_id":project},"origin":{"machine_id":f.identity.machine_id,"user_id":"user"},"recorded_at_ms":0,"is_rule":is_rule,"relations":relations,"work_targets":work_targets}),
+                        body: body.into(),
+                    }] },
+                },
+                expected_versions: vec![],
+                evidence: "Observed work target".into(),
+            }],
+        ).unwrap();
+    };
+    let body = "relationneedle verification evidence";
+    publish(&outgoing, body, false, json!([]), json!([]));
+    publish(
+        &rule,
+        "Read all of the standing rule.",
+        true,
+        json!([{"kind":"related","target_memory_id":outgoing}]),
+        target.clone(),
+    );
+    let link_to_rule = json!([{"kind":"related","target_memory_id":rule}]);
+    publish(
+        &Fixture::id(),
+        body,
+        false,
+        link_to_rule.clone(),
+        target.clone(),
+    );
+    publish(&Fixture::id(), body, false, link_to_rule, json!([]));
+    for _ in 0..3 {
+        publish(&Fixture::id(), body, false, json!([]), target.clone());
+    }
+    for id in [shown, &Fixture::id()] {
+        publish(id, body, false, json!([]), json!([]));
+    }
+
+    let control = RequestControl::default();
+    let discovery = f
+        .query(
+            json!({"project_path":folder,"recall_for":"relationneedle","memory_candidate_limit":1}),
+            &control,
+        )
+        .unwrap();
+    assert_eq!(discovery["rules"][0]["items"][0]["memory_id"], rule);
+    assert_eq!(
+        discovery["candidate_counts"]["memories"],
+        json!({"matched":8,"shown":1})
+    );
+    assert_eq!(discovery["candidates"][0]["memory_id"], shown);
+    // Both conditions: one ID. Incoming only: one. Outgoing only: one. Shared target only: three.
+    assert_eq!(discovery["related_not_shown_count"], 6);
+    let exact = f
+        .query(json!({"project_path":folder,"memory_ids":[rule]}), &control)
+        .unwrap();
+    assert_eq!(exact["memories"][0]["memory_id"], rule);
+    assert!(exact.get("related_not_shown_count").is_none());
+}
+
+fn publish_project_task(f: &Fixture, id: &str, project: &str, objective: &str, statuses: &[bool]) {
+    let heads = statuses.iter().map(|status| Head {
+        metadata: json!({"change_id":Fixture::id(),"applicability":{"scope":"project","project_id":project},"origin":{"machine_id":f.identity.machine_id,"user_id":"user"},"recorded_at_ms":0,"is_rule":false,"in_working_set":status,"relations":[],"work_targets":[]}),
+        body: format!("# Objective\n{objective}\n# Current position\nReviewed\n# Resume point\nPublish\n# References\nNone\n"),
+    }).collect();
+    f.store
+        .publish(
+            &Fixture::id(),
+            vec![Mutation {
+                unit: CurrentUnit {
+                    entity_id: id.into(),
+                    entity_type: "memory".into(),
+                    state: UnitState::Live { heads },
+                },
+                expected_versions: vec![],
+                evidence: "Observed Task status".into(),
+            }],
+        )
+        .unwrap();
+}
+
+#[test]
+fn fr_10_3_closed_tasks_follow_other_candidates_of_the_same_strength() {
+    let f = Fixture::new(64 * 1024);
+    let (folder, project) = recall_test_project(&f);
+    let mixed = Fixture::id();
+    let strong_closed = Fixture::id();
+    let open = Fixture::id();
+    let ordinary = Fixture::id();
+    let weak_closed = Fixture::id();
+    let weak_ordinary = Fixture::id();
+    let objective = "Prepare the release";
+    for (id, statuses) in [
+        (&strong_closed, [false].as_slice()),
+        (&open, [true].as_slice()),
+        (&mixed, [false, true].as_slice()),
+        (&weak_closed, [false].as_slice()),
+    ] {
+        publish_project_task(&f, id, &project, objective, statuses);
+    }
+    for id in [&ordinary, &weak_ordinary] {
+        f.publish(id, "Release notes reviewed", false, json!([]), vec![]);
+    }
+    f.semantic.set_hits(
+        [
+            (&strong_closed, 0.99),
+            (&mixed, 0.985),
+            (&open, 0.98),
+            (&ordinary, 0.97),
+            (&weak_closed, 0.45),
+            (&weak_ordinary, 0.40),
+        ]
+        .into_iter()
+        .map(|(id, score)| agentlaw_search::Hit {
+            memory_id: id.clone(),
+            change_id: f.store.read_current(id).unwrap().references().unwrap()[0]
+                .observed_version
+                .clone(),
+            score,
+        })
+        .collect(),
+    );
+    let control = RequestControl::default();
+    let discovery = f
+        .query(
+            json!({"project_path":folder,"recall_for":"deployment handoff"}),
+            &control,
+        )
+        .unwrap();
+    assert_eq!(
+        discovery["candidate_counts"]["memories"],
+        json!({"matched":6,"shown":6})
+    );
+    let ids: Vec<&str> = discovery["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["memory_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            &mixed,
+            &open,
+            &ordinary,
+            &strong_closed,
+            &weak_ordinary,
+            &weak_closed
+        ]
+        .map(String::as_str)
+    );
+    let exact = f
+        .query(json!({"memory_ids":[strong_closed]}), &control)
+        .unwrap();
+    assert_eq!(exact["memories"][0]["memory_id"], strong_closed);
+    assert_eq!(
+        exact["memories"][0]["current_heads"][0]["what_to_remember"],
+        format!("# Objective\n{objective}\n# Current position\nReviewed\n# Resume point\nPublish\n# References\nNone\n")
+    );
+    assert_eq!(
+        exact["memories"][0]["current_heads"][0]["in_working_set"],
+        false
+    );
+}
+
+#[test]
+fn fr_10_2_active_task_choices_take_priority_before_candidate_limits() {
+    let mut f = Fixture::new(64 * 1024);
+    let (folder, project) = recall_test_project(&f);
+    let active = [Fixture::id(), Fixture::id(), Fixture::id()];
+    for id in &active {
+        publish_project_task(&f, id, &project, "Prepare the release", &[true]);
+    }
+    let ordinary: Vec<_> = (0..10).map(|_| Fixture::id()).collect();
+    for id in &ordinary {
+        f.publish(
+            id,
+            &"Reviewed deployment evidence. ".repeat(24),
+            false,
+            json!([]),
+            vec![],
+        );
+    }
+    let control = RequestControl::default();
+    let candidate_ids = |response: &Value| -> Vec<String> {
+        response["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|candidate| candidate["memory_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let active_request = json!({"project_path":folder,"recall_for":"handoffneedle",
+        "include_active_tasks":true,"memory_candidate_limit":16});
+    f.semantic.set_hits(vec![]);
+    let active_only = f.query(active_request.clone(), &control).unwrap();
+    let active_order = candidate_ids(&active_only);
+    assert_eq!(active_order.len(), active.len());
+    assert!(active.iter().all(|id| active_order.contains(id)));
+
+    f.semantic.set_hits(
+        ordinary
+            .iter()
+            .map(|id| (id, 0.97))
+            .chain([(&active[0], 0.45)])
+            .map(|(id, score)| agentlaw_search::Hit {
+                memory_id: id.clone(),
+                change_id: f.store.read_current(id).unwrap().references().unwrap()[0]
+                    .observed_version
+                    .clone(),
+                score,
+            })
+            .collect(),
+    );
+
+    let mut ordinary_request = active_request.clone();
+    ordinary_request
+        .as_object_mut()
+        .unwrap()
+        .remove("include_active_tasks");
+    let search = f.query(ordinary_request, &control).unwrap();
+    let search_order = candidate_ids(&search);
+    assert_eq!(search_order.len(), ordinary.len() + 1);
+    assert!(search_order[..ordinary.len()]
+        .iter()
+        .all(|id| ordinary.contains(id)));
+    assert_eq!(search_order.last(), Some(&active[0]));
+    let weak = search["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["code"] == "weak_retrieval_match")
+        .unwrap();
+    assert_eq!(weak["memory_ids"], json!([active[0]]));
+
+    let ample = f.query(active_request.clone(), &control).unwrap();
+    for id in &active {
+        let row = ample["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["memory_id"] == *id)
+            .unwrap();
+        let channels: Vec<_> = row["retrieval_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|path| path["via"].as_array().unwrap())
+            .collect();
+        assert!(channels.contains(&&json!("active_task")), "{row}");
+        assert_eq!(
+            channels.contains(&&json!("vector")),
+            id == &active[0],
+            "{row}"
+        );
+    }
+
+    let mut count_limited = active_request.clone();
+    count_limited["memory_candidate_limit"] = json!(3);
+    let result = f.query(count_limited, &control).unwrap();
+    let count_limited_ids = candidate_ids(&result);
+    assert_eq!(
+        result["candidate_counts"]["memories"],
+        json!({"matched":13,"shown":3})
+    );
+
+    f.identity.response_limit = 4096;
+    let bounded = f.query(active_request, &control).unwrap();
+    assert!(bounded.get("artifact").is_none(), "{bounded}");
+    let bounded_ids = candidate_ids(&bounded);
+    assert!((3..13).contains(&bounded_ids.len()), "{bounded}");
+    assert_eq!(
+        bounded["candidate_counts"]["memories"],
+        json!({"matched":13,"shown":bounded_ids.len()})
+    );
+    assert_eq!(
+        (count_limited_ids.as_slice(), &bounded_ids[..3]),
+        (active_order.as_slice(), active_order.as_slice()),
+        "active Task order under count and byte limits"
+    );
+}
+
+#[test]
+fn fr_05_4_recall_limit_notice_distinguishes_fixed_goal_from_transport() {
+    let mut f = Fixture::new(64 * 1024);
+    f.semantic.set_model(FakeModel::Loading);
+    let rule = Fixture::id();
+    f.publish(
+        &rule,
+        "Review the source evidence.",
+        true,
+        json!([]),
+        vec![],
+    );
+    for _ in 0..100 {
+        f.publish(
+            &Fixture::id(),
+            &format!("transportneedle {}", "evidence ".repeat(70)),
+            false,
+            json!([]),
+            vec![],
+        );
+    }
+    let request = json!({"recall_for":"transportneedle","memory_candidate_limit":100});
+    let mut notices = Vec::new();
+    for transport in [65536, 32768, 4096] {
+        f.identity.response_limit = transport;
+        let result = f
+            .query(request.clone(), &RequestControl::default())
+            .unwrap();
+        assert!(result.get("artifact").is_none(), "{transport}: {result}");
+        assert_eq!(result["rules"][0]["items"][0]["memory_id"], rule);
+        let shown = result["candidates"].as_array().unwrap().len();
+        assert!((1..100).contains(&shown), "{transport}: shown {shown}");
+        assert_eq!(
+            result["candidate_counts"]["memories"],
+            json!({"matched":100,"shown":shown})
+        );
+        let limit = &result["response_limit"];
+        assert_eq!(limit["applied_bytes"], transport.min(32768));
+        assert!(limit["user_notice"]
+            .as_str()
+            .is_some_and(|notice| notice.to_lowercase().contains("search")));
+        notices.push(limit.clone());
+    }
+    let transport = &notices[2];
+    assert_eq!(transport["config_key"], "response_limit_bytes");
+    assert_eq!(transport["config_file"], json!(f.identity.config_file));
+    assert!(
+        notices[..2].iter().all(|notice| notice.get("config_key").is_none() && notice.get("config_file").is_none()),
+        "{notices:?}"
+    );
+}
+
+#[test]
+fn fr_05_4_recall_file_reports_transport_limit_when_candidates_are_omitted() {
+    const TRANSPORT_LIMIT: usize = 65536;
+    let mut f = Fixture::new(TRANSPORT_LIMIT);
+    let config_file = f.dir.path().join("config.json");
+    f.identity.config_file = Some(config_file.clone());
+    f.semantic.set_model(FakeModel::Loading);
+
+    for _ in 0..2 {
+        f.publish(
+            &Fixture::id(),
+            "deliverystamp evidence",
+            false,
+            json!([]),
+            vec![],
+        );
+    }
+    let request = json!({"recall_for":"deliverystamp","memory_candidate_limit":2});
+    let control = RequestControl::default();
+    let inline = f.query(request.clone(), &control).unwrap();
+    assert!(inline.get("artifact").is_none(), "{inline}");
+    assert_eq!(
+        inline["candidate_counts"]["memories"],
+        json!({"matched":2,"shown":2})
+    );
+
+    let mut required_bytes = 0;
+    for number in 1..=3 {
+        let body = format!(
+            "Review rule {number}.\n{}",
+            "Keep the source evidence.\n".repeat(1024)
+        );
+        required_bytes += body.len();
+        f.publish(&Fixture::id(), &body, true, json!([]), vec![]);
+    }
+    assert!(required_bytes > TRANSPORT_LIMIT);
+
+    let envelope = f.query(request, &control).unwrap();
+    assert_eq!(envelope["code"], "complete_content_in_file");
+    let path = envelope["artifact"]["path"].as_str().unwrap();
+    let file: Value = serde_json::from_reader(std::fs::File::open(path).unwrap()).unwrap();
+    assert_eq!(
+        file["candidate_counts"]["memories"],
+        json!({"matched":2,"shown":0})
+    );
+    let limit = &file["response_limit"];
+    assert_eq!(limit["applied_bytes"], TRANSPORT_LIMIT, "{limit}");
+    assert_eq!(limit["config_key"], "response_limit_bytes");
+    assert_eq!(limit["config_file"], json!(config_file));
+}
+
+#[test]
+fn fr_05_4_accepted_recall_keeps_its_candidate_limit_snapshot() {
+    use crate::installation::{
+        config,
+        registry::{ConfigRegistry, ConfigSnapshot, ConfigState},
+        setup,
+    };
+    use crate::protocol::{BindingRef, SetupCommand};
+    use std::{
+        sync::{mpsc::sync_channel, Arc},
+        time::Duration,
+    };
+
+    let f = Fixture::new(64 * 1024);
+    for _ in 0..4 {
+        f.publish(
+            &Fixture::id(),
+            "snapshotneedle evidence",
+            false,
+            json!([]),
+            vec![],
+        );
+        publish_recall_procedure(&f, "snapshotneedle", "Check the snapshot");
+    }
+    let state = f.dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let path = state.join("config.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&json!({
+            "memory_store_path": f.identity.root,
+            "user_id": f.identity.user_id,
+            "memory_candidate_limit": 2,
+            "procedure_candidate_limit": 3
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let key = agentlaw_storage::binding_identity(&f.identity.root, &f.identity.local).unwrap();
+    let reference = BindingRef::new(&key, &f.identity.user_id);
+    let registry = ConfigRegistry::new();
+    registry.publish(ConfigState::Ready(Arc::new(ConfigSnapshot {
+        config: config::load(&state).unwrap().unwrap(),
+        key,
+        reference,
+    })));
+    let mut identity = f.identity;
+    identity.config_file = Some(path);
+    let deps = crate::test_support::store_service::deps(f.dir.path());
+    let indexer = deps.indexer.clone();
+    let service =
+        crate::store::service::StoreService::open(identity, deps, &RequestControl::default())
+            .unwrap();
+    let recall = || {
+        QueryRequest::Recall(
+            serde_json::from_value(json!({"recall_for":"snapshotneedle"})).unwrap(),
+        )
+    };
+    let (accepted_tx, accepted_rx) = sync_channel(0);
+    let (resume_tx, resume_rx) = sync_channel(0);
+    let timeout = Duration::from_secs(30);
+    let (previous, next) = std::thread::scope(|scope| {
+        let service = &service;
+        let registry = &registry;
+        let pending = scope.spawn(move || {
+            let snapshot = registry.resolve(&reference).unwrap();
+            accepted_tx.send(()).unwrap();
+            resume_rx.recv_timeout(timeout).unwrap();
+            service.query_with_snapshot(recall(), &snapshot, &RequestControl::default())
+        });
+        accepted_rx.recv_timeout(timeout).unwrap();
+        let update = [
+            ("memory_candidate_limit", "1"),
+            ("procedure_candidate_limit", "2"),
+        ]
+        .into_iter()
+        .try_for_each(|(key, value)| {
+            setup::command(
+                &state,
+                registry,
+                SetupCommand::ConfigSet {
+                    key: key.into(),
+                    value: value.into(),
+                },
+            )
+            .map(|_| ())
+        });
+        resume_tx.send(()).unwrap();
+        let previous = pending.join().unwrap();
+        let current = registry.resolve(&reference).unwrap();
+        let next = service.query_with_snapshot(recall(), &current, &RequestControl::default());
+        (update.and(previous), next)
+    });
+    service.close();
+    assert!(indexer.shutdown(Duration::from_secs(10)));
+
+    for (result, memories, procedures) in [(previous, 2, 3), (next, 1, 2)] {
+        let result = result.unwrap();
+        assert_eq!(
+            result["candidate_counts"],
+            json!({
+                "memories":{"matched":4,"shown":memories},
+                "learned_procedures":{"matched":4,"shown":procedures},
+            })
+        );
+    }
 }

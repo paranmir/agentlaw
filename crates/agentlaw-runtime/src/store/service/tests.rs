@@ -210,6 +210,8 @@ fn command_snapshot_response_limit_applies_to_connected_restore() {
             history_response_limit_bytes: 512,
             runtime_path: Some(service.identity.local.clone()),
             response_limit_bytes: 4096,
+            memory_candidate_limit: service.identity.memory_candidate_limit,
+            procedure_candidate_limit: service.identity.procedure_candidate_limit,
         },
     };
     let request = serde_json::from_value(json!({"intent":"create","project_path":dir.path().to_string_lossy(),"project_name":"Limited restore","restore_context":true,"recall_for":"Restore the connected project context"})).unwrap();
@@ -546,6 +548,8 @@ fn interrupted_initialization_can_retry_before_marker_is_written() {
         binding_id: id(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     let invalid = dir.path().join("not-a-directory");
@@ -560,6 +564,8 @@ fn interrupted_initialization_can_retry_before_marker_is_written() {
         binding_id: identity.binding_id.clone(),
         history_limit: identity.history_limit,
         response_limit: identity.response_limit,
+        memory_candidate_limit: identity.memory_candidate_limit,
+        procedure_candidate_limit: identity.procedure_candidate_limit,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     assert!(StoreService::open(identity, invalid_deps, &RequestControl::default()).is_err());
@@ -584,6 +590,8 @@ fn established_binding_with_missing_fence_is_not_reinitialized() {
         binding_id: service.identity.binding_id.clone(),
         history_limit: service.identity.history_limit,
         response_limit: service.identity.response_limit,
+        memory_candidate_limit: service.identity.memory_candidate_limit,
+        procedure_candidate_limit: service.identity.procedure_candidate_limit,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     let fence = retry.local.join("canonical/source-fence");
@@ -623,6 +631,8 @@ fn startup_rediscovers_and_removes_retired_files() {
         binding_id: service.identity.binding_id.clone(),
         history_limit: service.identity.history_limit,
         response_limit: service.identity.response_limit,
+        memory_candidate_limit: service.identity.memory_candidate_limit,
+        procedure_candidate_limit: service.identity.procedure_candidate_limit,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     service.close();
@@ -647,6 +657,8 @@ fn corrupt_control_bytes_are_preserved_and_open_fails() {
         binding_id: service.identity.binding_id.clone(),
         history_limit: service.identity.history_limit,
         response_limit: service.identity.response_limit,
+        memory_candidate_limit: service.identity.memory_candidate_limit,
+        procedure_candidate_limit: service.identity.procedure_candidate_limit,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     service.close();
@@ -672,6 +684,8 @@ fn corrupt_source_fence_is_preserved_and_open_fails() {
         binding_id: service.identity.binding_id.clone(),
         history_limit: service.identity.history_limit,
         response_limit: service.identity.response_limit,
+        memory_candidate_limit: service.identity.memory_candidate_limit,
+        procedure_candidate_limit: service.identity.procedure_candidate_limit,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     service.close();
@@ -709,6 +723,8 @@ fn locked_retired_file_is_retried_on_next_start() {
         binding_id: service.identity.binding_id.clone(),
         history_limit: service.identity.history_limit,
         response_limit: service.identity.response_limit,
+        memory_candidate_limit: service.identity.memory_candidate_limit,
+        procedure_candidate_limit: service.identity.procedure_candidate_limit,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     service.close();
@@ -725,6 +741,8 @@ fn locked_retired_file_is_retried_on_next_start() {
         binding_id: reopened.identity.binding_id.clone(),
         history_limit: reopened.identity.history_limit,
         response_limit: reopened.identity.response_limit,
+        memory_candidate_limit: reopened.identity.memory_candidate_limit,
+        procedure_candidate_limit: reopened.identity.procedure_candidate_limit,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     reopened.close();
@@ -1091,6 +1109,8 @@ fn corruption_at_open_preserves_retained_proposals_and_decided_recovery_material
             binding_id: service.identity.binding_id.clone(),
             history_limit: service.identity.history_limit,
             response_limit: service.identity.response_limit,
+            memory_candidate_limit: service.identity.memory_candidate_limit,
+            procedure_candidate_limit: service.identity.procedure_candidate_limit,
             config_file: service.identity.config_file.clone(),
         };
         service.close();
@@ -1214,6 +1234,8 @@ impl StoreService {
             binding_id: self.identity.binding_id.clone(),
             history_limit: self.identity.history_limit,
             response_limit: self.identity.response_limit,
+            memory_candidate_limit: self.identity.memory_candidate_limit,
+            procedure_candidate_limit: self.identity.procedure_candidate_limit,
             config_file: self.identity.config_file.clone(),
         }
     }

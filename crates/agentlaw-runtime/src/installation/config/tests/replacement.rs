@@ -8,6 +8,8 @@ fn selections(root: &Path) -> (Config, Config) {
         history_response_limit_bytes: 8192,
         runtime_path: None,
         response_limit_bytes: 65536,
+        memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
     };
     let next = Config {
         memory_store_path: root.join("new"),

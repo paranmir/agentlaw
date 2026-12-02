@@ -15,6 +15,8 @@ fn bounded_queue_processes_one_stores_commands_in_order() {
         binding_id: uuid::Uuid::new_v4().to_string(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     writer.bind_identity(&identity).unwrap();
@@ -108,6 +110,8 @@ fn cancellation_at_dequeue_never_runs_the_waiting_command() {
         binding_id: uuid::Uuid::new_v4().to_string(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     writer.bind_identity(&identity).unwrap();
@@ -198,6 +202,8 @@ fn started_recovery_finishes_result_record_after_caller_cancels() {
         binding_id: uid(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     writer.bind_identity(&identity).unwrap();
@@ -309,6 +315,8 @@ fn stale_import_preserves_sync_inputs_changed_code() {
         binding_id: uid(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     writer.bind_identity(&identity).unwrap();

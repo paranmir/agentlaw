@@ -390,3 +390,9 @@ Management uses `learned-procedure list` and `learned-procedure search --query
 <text>`; `--help` lists filters and output formats. `history export --memory-id
 <id> --output <new-file>` writes complete versioned JSONL through a temporary
 file, without overwriting existing output.
+
+### Recall candidate previews
+
+Use `agentlaw config set memory_candidate_limit 8` or `agentlaw config set procedure_candidate_limit 3` to change the installation defaults for subsequent requests. Read either value with `agentlaw config get <key>`. Each omitted request field uses its installation value, or 10 memories and 5 procedures respectively when the setting is absent. A request override applies only to that call.
+
+Both request overrides and installation limits accept integers from 1 through 4294967295. Matched counts, required rules and Task handoffs remain available. A positive `related_not_shown_count` means that a displayed memory links to an omitted match or shares its work target. Search for that target or refine the question to inspect those memories. When the fixed 32 KiB target limits inline previews, the size notice identifies that target and suggests refining the search. A smaller configured transport limit is identified by its setting. Required content can exceed the 32 KiB preview target. When the required response exceeds the configured transport limit, read the version-frozen result file.

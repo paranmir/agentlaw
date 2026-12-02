@@ -726,6 +726,8 @@ fn handle_sync_completes_with_legacy_response_shape() {
         binding_id: uid(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     let mut dependencies = deps(f._temp.path());
@@ -855,6 +857,8 @@ fn sync_service(f: &Fixture) -> crate::store::service::StoreService {
         binding_id: uid(),
         history_limit: 8192,
         response_limit: 65536,
+        memory_candidate_limit: agentlaw_flows::store::DEFAULT_MEMORY_CANDIDATE_LIMIT,
+        procedure_candidate_limit: agentlaw_flows::store::DEFAULT_PROCEDURE_CANDIDATE_LIMIT,
         config_file: Some(std::path::PathBuf::from("test-config.json")),
     };
     let mut dependencies = crate::test_support::store_service::deps(f._temp.path());

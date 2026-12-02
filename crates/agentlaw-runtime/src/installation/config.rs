@@ -1,8 +1,10 @@
 //! Installation-local selection; paths never establish a project identity.
 use agentlaw_contracts::{DomainError, Result};
+use agentlaw_flows::store::{DEFAULT_MEMORY_CANDIDATE_LIMIT, DEFAULT_PROCEDURE_CANDIDATE_LIMIT};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
+    num::NonZeroU32,
     path::{Path, PathBuf},
 };
 
@@ -20,6 +22,10 @@ pub struct Config {
     pub runtime_path: Option<PathBuf>,
     #[serde(default = "default_response_limit")]
     pub response_limit_bytes: usize,
+    #[serde(default = "default_memory_candidate_limit")]
+    pub memory_candidate_limit: NonZeroU32,
+    #[serde(default = "default_procedure_candidate_limit")]
+    pub procedure_candidate_limit: NonZeroU32,
 }
 
 impl Config {
@@ -38,6 +44,14 @@ pub fn default_history_limit() -> usize {
     8192
 }
 
+fn default_memory_candidate_limit() -> NonZeroU32 {
+    DEFAULT_MEMORY_CANDIDATE_LIMIT
+}
+
+fn default_procedure_candidate_limit() -> NonZeroU32 {
+    DEFAULT_PROCEDURE_CANDIDATE_LIMIT
+}
+
 pub fn get_value(root: &Path, selected: Option<&Config>, key: &str) -> Result<serde_json::Value> {
     let (value, field) = match key {
         "history.response_limit_bytes" => (
@@ -47,6 +61,20 @@ pub fn get_value(root: &Path, selected: Option<&Config>, key: &str) -> Result<se
         "response_limit_bytes" => (
             selected.map_or_else(default_response_limit, |c| c.response_limit_bytes),
             "response_limit_bytes",
+        ),
+        "memory_candidate_limit" => (
+            selected
+                .map_or(DEFAULT_MEMORY_CANDIDATE_LIMIT, |c| c.memory_candidate_limit)
+                .get() as usize,
+            "memory_candidate_limit",
+        ),
+        "procedure_candidate_limit" => (
+            selected
+                .map_or(DEFAULT_PROCEDURE_CANDIDATE_LIMIT, |c| {
+                    c.procedure_candidate_limit
+                })
+                .get() as usize,
+            "procedure_candidate_limit",
         ),
         _ => {
             return Err(DomainError::new(
@@ -401,24 +429,69 @@ pub fn save_initial(root: &Path, config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Validate a delivery setting without opening installation state or coordination.
+/// Validate an installation limit without opening installation state or coordination.
 pub fn validate_limit(key: &str, value: &str) -> Result<usize> {
-    let number: usize = value.parse().map_err(|_| {
-        DomainError::new(
-            "invalid_configuration",
-            "Use a positive integer byte count within the platform's supported range.",
-        )
-    })?;
-    match key {
-        "history.response_limit_bytes" if number > 0 => Ok(number),
-        "response_limit_bytes" if number >= 4096 => Ok(number),
-        _ => Err(DomainError::new("invalid_configuration", "Supported settings: history.response_limit_bytes (>0), response_limit_bytes (>=4096). These control delivery, never truncate memory.")),
+    LimitUpdate::parse(key, value).map(LimitUpdate::value)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum LimitUpdate {
+    HistoryBytes(usize),
+    ResponseBytes(usize),
+    MemoryCandidates(NonZeroU32),
+    ProcedureCandidates(NonZeroU32),
+}
+
+impl LimitUpdate {
+    pub(super) fn parse(key: &str, value: &str) -> Result<Self> {
+        let candidate_count = || {
+            value.parse().map_err(|_| {
+                DomainError::new(
+                    "invalid_configuration",
+                    "Use an integer candidate count from 1 to 4294967295.",
+                )
+            })
+        };
+        match key {
+            "memory_candidate_limit" => return candidate_count().map(Self::MemoryCandidates),
+            "procedure_candidate_limit" => return candidate_count().map(Self::ProcedureCandidates),
+            _ => {}
+        }
+        let number: usize = value.parse().map_err(|_| {
+            DomainError::new(
+                "invalid_configuration",
+                "Use a positive integer byte count within the platform's supported range.",
+            )
+        })?;
+        match key {
+            "history.response_limit_bytes" if number > 0 => Ok(Self::HistoryBytes(number)),
+            "response_limit_bytes" if number >= 4096 => Ok(Self::ResponseBytes(number)),
+            _ => Err(DomainError::new("invalid_configuration", "Supported settings: history.response_limit_bytes (>0), response_limit_bytes (>=4096). These control delivery, never truncate memory.")),
+        }
+    }
+
+    pub(super) fn value(self) -> usize {
+        match self {
+            Self::HistoryBytes(value) | Self::ResponseBytes(value) => value,
+            Self::MemoryCandidates(value) | Self::ProcedureCandidates(value) => {
+                value.get() as usize
+            }
+        }
+    }
+
+    pub(super) fn apply(self, config: &mut Config) {
+        match self {
+            Self::HistoryBytes(value) => config.history_response_limit_bytes = value,
+            Self::ResponseBytes(value) => config.response_limit_bytes = value,
+            Self::MemoryCandidates(value) => config.memory_candidate_limit = value,
+            Self::ProcedureCandidates(value) => config.procedure_candidate_limit = value,
+        }
     }
 }
 
-/// Only documented delivery settings are mutable here; binding changes go through setup.
+/// Change a documented installation limit. Binding changes go through setup.
 pub fn set_limit(root: &Path, key: &str, value: &str) -> Result<serde_json::Value> {
-    let number = validate_limit(key, value)?;
+    let update = LimitUpdate::parse(key, value)?;
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -444,13 +517,9 @@ pub fn set_limit(root: &Path, key: &str, value: &str) -> Result<serde_json::Valu
         )
     })?;
     let mut next = old.clone();
-    if key == "history.response_limit_bytes" {
-        next.history_response_limit_bytes = number;
-    } else {
-        next.response_limit_bytes = number;
-    }
+    update.apply(&mut next);
     replace_selection(root, &old, &next)?;
     Ok(
-        serde_json::json!({"key":key,"value":number,"applies":"next_request","config_path":root.join("config.json")}),
+        serde_json::json!({"key":key,"value":update.value(),"applies":"next_request","config_path":root.join("config.json")}),
     )
 }
