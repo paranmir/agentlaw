@@ -161,6 +161,10 @@ fn consolidation_conflicts(
     for (field, explicit) in [
         ("applies_to", proposal.applies_to.is_some()),
         ("is_rule", proposal.is_rule.is_some()),
+        (
+            "rule_condition",
+            proposal.rule_condition.is_some() || proposal.is_rule == Some(false),
+        ),
         ("in_working_set", proposal.in_working_set.is_some()),
         ("related_memory_ids", proposal.related_memory_ids.is_some()),
         (
@@ -172,12 +176,16 @@ fn consolidation_conflicts(
         if explicit {
             continue;
         }
-        let values = parents
+        let applicable_parents = parents
             .iter()
+            .filter(|parent| field != "rule_condition" || parent.is_rule);
+        let values = applicable_parents
+            .clone()
             .map(|parent| {
                 Ok(match field {
                     "applies_to" => json!(parent.applicability),
                     "is_rule" => json!(parent.is_rule),
+                    "rule_condition" => json!(parent.rule_condition.as_deref().unwrap_or("always")),
                     "in_working_set" => json!(parent.in_working_set),
                     "related_memory_ids" => relations(parent, "related")?,
                     "required_memory_ids" => relations(parent, "required")?,
@@ -190,8 +198,7 @@ fn consolidation_conflicts(
             .first()
             .is_some_and(|first| values.iter().any(|value| value != first))
         {
-            let heads: Vec<_> = parents
-                .iter()
+            let heads: Vec<_> = applicable_parents
                 .zip(values)
                 .map(|(parent, value)| json!({"memory_ref":parent.memory_ref,"value":value}))
                 .collect();
@@ -477,7 +484,9 @@ pub(crate) fn preflight_with_relations(
                 "Provide nonempty evidence and resubmit.",
             ));
         }
-        if p.operation != Operation::Evolve || p.what_to_remember.is_some() {
+        if p.operation != Operation::DeleteMemory
+            && (p.operation != Operation::Evolve || p.what_to_remember.is_some())
+        {
             proposal_body(p, &[])?;
         }
         let refs = match p.operation {
@@ -491,7 +500,7 @@ pub(crate) fn preflight_with_relations(
                 }
                 Vec::new()
             }
-            Operation::Evolve => p
+            Operation::Evolve | Operation::DeleteMemory => p
                 .parent_refs
                 .clone()
                 .ok_or_else(|| DomainError::new("invalid_input", "parent_refs is required."))?,
@@ -529,10 +538,10 @@ pub(crate) fn preflight_with_relations(
             }
             states.insert(state.resolved_id.clone(), state);
         }
-        if p.operation == Operation::Evolve && states.len() != 1 {
+        if matches!(p.operation, Operation::Evolve | Operation::DeleteMemory) && states.len() != 1 {
             return Err(DomainError::new(
                 "invalid_parent_identity",
-                "Evolve requires all heads of exactly one memory.",
+                "Supply all current heads of exactly one memory.",
             )
             .into());
         }
@@ -566,6 +575,52 @@ pub(crate) fn preflight_with_relations(
         }
         if stale {
             stale_proposals.push(ProposalLocation::field(index, reference_field));
+            continue;
+        }
+        if p.operation == Operation::DeleteMemory {
+            let target = &parents[0].memory_ref.memory_id;
+            if parents.iter().any(|head| head.in_working_set == Some(true)) {
+                return Err(DomainError::new(
+                    "invalid_input",
+                    "Close the active Task before requesting deletion of its closed version.",
+                )
+                .into());
+            }
+            // Changed identities are checked using their final relations at publication.
+            let replaced: HashSet<_> = input
+                .iter()
+                .flat_map(|proposal| {
+                    proposal
+                        .parent_refs
+                        .iter()
+                        .flatten()
+                        .chain(proposal.consolidation_refs.iter().flatten())
+                })
+                .map(|reference| reference.memory_id.as_str())
+                .collect();
+            for state in source.inventory()? {
+                if replaced.contains(state.resolved_id.as_str()) {
+                    continue;
+                }
+                for required in state
+                    .heads
+                    .iter()
+                    .flat_map(|head| &head.required_memory_ids)
+                {
+                    if required == target
+                        || source
+                            .current(required)?
+                            .is_some_and(|state| state.resolved_id == *target)
+                    {
+                        return Err(DomainError::new(
+                            "invalid_input",
+                            "Remove required references to this memory before deleting it.",
+                        )
+                        .into());
+                    }
+                }
+            }
+            resolved_applicability.push(parents[0].applicability.clone());
             continue;
         }
         let mut has_conflict = false;
@@ -621,6 +676,30 @@ pub(crate) fn preflight_with_relations(
             return Err(DomainError::new("invalid_input", "Create requires applies_to.").into());
         }
         inherited(&mut p.is_rule, &parents, |m| m.is_rule, "is_rule")?;
+        if p.is_rule == Some(true) {
+            if p.rule_condition.is_none() {
+                let mut conditions = parents
+                    .iter()
+                    .filter(|parent| parent.is_rule)
+                    .map(|parent| parent.rule_condition.as_deref().unwrap_or("always"));
+                if let Some(first) = conditions.next() {
+                    if conditions.any(|condition| condition != first) {
+                        return Err(DomainError::new(
+                            "metadata_resolution_required",
+                            "Specify rule_condition; parent conditions differ.",
+                        )
+                        .into());
+                    }
+                    p.rule_condition = Some(first.to_owned());
+                }
+            }
+        } else if p.rule_condition.is_some() {
+            return Err(DomainError::new(
+                "invalid_input",
+                "Only standing rules have an application condition.",
+            )
+            .into());
+        }
         let inherited_ids = |ids: &[String]| {
             let mut ids = ids.to_vec();
             if p.operation == Operation::Consolidate {
@@ -746,7 +825,7 @@ pub(crate) fn preflight_with_relations(
             "metadata_resolution_required",
             "Specify the final values of the listed consolidation fields.",
         )
-        .with_next_action("Submit applies_to as a scope array, is_rule and in_working_set as booleans, related_memory_ids and required_memory_ids as target ID arrays, and work_targets as an array of work-target objects for the listed fields.")
+        .with_next_action("Submit applies_to as a scope array, rule_condition as always or a one-line condition, is_rule and in_working_set as booleans, related_memory_ids and required_memory_ids as target ID arrays, and work_targets as an array of work-target objects for the listed fields.")
         , conflicts));
     }
     if !missing_dispositions.is_empty() {

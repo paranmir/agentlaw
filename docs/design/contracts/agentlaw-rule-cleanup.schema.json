@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "rule_cleanup response field",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "status": {
+          "const": "required"
+        },
+        "always_body_bytes": {
+          "type": "integer",
+          "minimum": 16385
+        },
+        "threshold_bytes": {
+          "const": 16384
+        },
+        "guide": {
+          "type": "object",
+          "properties": {
+            "skill": {
+              "type": "string",
+              "minLength": 1
+            },
+            "file": {
+              "type": "string",
+              "minLength": 1
+            },
+            "section": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "skill",
+            "file",
+            "section"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "status",
+        "always_body_bytes",
+        "threshold_bytes",
+        "guide"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "status": {
+          "const": "unavailable"
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}

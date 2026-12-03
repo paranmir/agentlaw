@@ -62,3 +62,20 @@ do not establish semantic readiness. For a recall integrity error (`source_corru
 only within authorization. Recurring friction may warrant a learned procedure
 through `remember_this`. These procedures are saved instructions, distinct from
 installed harness skills.
+
+<!-- agentlaw:rule-cleanup -->
+## Clean up standing rules
+
+Review every current rule in the reported scope, including conditional rules.
+Keep unchanged rules without requesting approval. Where changes belong together,
+propose them as a group. For each group show the IDs, the problem, the proposed
+conditions and full bodies, the exceptions preserved, and the change in UTF-8
+bytes of always-applied instructions. Ask the user to resolve unclear priorities.
+
+Keep a rule always applicable, give it a condition, consolidate overlapping
+rules, demote it to ordinary memory, or request separate approval to delete it.
+Preserve the meaning and exceptions. Do not propose sentence compression.
+Apply only approved groups against their current parent references. If approval
+covers only part of a group, present the revised proposal before writing.
+Close an active Task before requesting separate approval to delete its closed
+version. Resolve incoming required references before deleting a memory.

@@ -3,6 +3,48 @@
   "schema": "agentlaw-input.schema.json",
   "examples": [
     {
+      "id": "delete-memory",
+      "valid": true,
+      "input": {
+        "action": "remember_this",
+        "memories": [
+          {
+            "operation": "delete_memory",
+            "parent_refs": [
+              {
+                "memory_id": "11111111-1111-4111-8111-111111111111",
+                "observed_version": "example-returned-version"
+              }
+            ],
+            "evidence": "The user explicitly approved logical deletion of this memory."
+          }
+        ]
+      },
+      "reason": "Logically delete one memory using its observed current parents."
+    },
+    {
+      "id": "conditional-rule",
+      "valid": true,
+      "input": {
+        "action": "remember_this",
+        "memories": [
+          {
+            "operation": "evolve",
+            "evidence": "The user confirmed the change.",
+            "is_rule": true,
+            "parent_refs": [
+              {
+                "memory_id": "11111111-1111-4111-8111-111111111111",
+                "observed_version": "example-returned-version"
+              }
+            ],
+            "rule_condition": "release review"
+          }
+        ]
+      },
+      "reason": "A rule may inherit its body and change its condition."
+    },
+    {
       "id": "rule-metadata-only",
       "valid": true,
       "input": {

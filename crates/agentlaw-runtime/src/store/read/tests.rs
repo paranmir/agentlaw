@@ -1476,6 +1476,7 @@ fn fr_06_5_automatically_applied_rules_are_minimal_but_explicit_and_required_rul
     let heads = exact["memories"][0]["current_heads"].as_array().unwrap();
     assert_eq!(heads.len(), 1);
     assert_eq!(heads[0]["what_to_remember"], winner);
+    assert_eq!(heads[0]["rule_condition"], "always");
     assert_eq!(
         heads[0]["memory_ref"],
         json!(
@@ -3263,6 +3264,9 @@ fn fr_05_3_recall_fits_complete_candidates_at_the_serialized_boundary() {
     let rule = Fixture::id();
     let base = "Keep the original \"규칙\" intact.\n";
     f.publish(&rule, base, true, json!([]), vec![]);
+    let required = Fixture::id();
+    let required_base = "Retain the delivery receipt.";
+    f.publish(&required, required_base, false, json!([]), vec![]);
     for _ in 0..2 {
         f.publish(
             &Fixture::id(),
@@ -3273,7 +3277,7 @@ fn fr_05_3_recall_fits_complete_candidates_at_the_serialized_boundary() {
         );
         publish_recall_procedure(&f, "budgetneedle", &"Procedure ".repeat(40));
     }
-    let request = json!({"recall_for":"budgetneedle","memory_candidate_limit":1,"procedure_candidate_limit":1});
+    let request = json!({"recall_for":"budgetneedle","memory_ids":[required],"memory_candidate_limit":1,"procedure_candidate_limit":1});
     let clock_width = |result: &Value| result["current_time"].as_str().unwrap().len();
     let small = (0..4)
         .map(|_| f.query(request.clone(), &control).unwrap())
@@ -3287,18 +3291,35 @@ fn fr_05_3_recall_fits_complete_candidates_at_the_serialized_boundary() {
         .unwrap();
 
     for extra in [0, 1] {
-        let version = f.store.read_current(&rule).unwrap().references().unwrap()[0]
+        let version = f
+            .store
+            .read_current(&required)
+            .unwrap()
+            .references()
+            .unwrap()[0]
             .observed_version
             .clone();
-        let body = format!("{base}{}", "x".repeat(padding + extra));
-        f.publish(&rule, &body, true, json!([]), vec![version]);
+        let body = format!("{required_base}{}", "x".repeat(padding + extra));
+        f.publish(&required, &body, false, json!([]), vec![version]);
         // The clock may serialize a different number of fractional-second digits.
         let response = (0..16)
             .map(|_| f.query(request.clone(), &control).unwrap())
             .find(|result| clock_width(result) == clock_width(&small))
             .expect("a recall with the same serialized clock width as the calibration response");
         let size = serde_json::to_vec(&response).unwrap().len();
-        assert_eq!(response["rules"][0]["items"][0]["what_to_remember"], body);
+        assert_eq!(response["rules"], small["rules"]);
+        assert!(response.get("rule_cleanup").is_none());
+        assert_eq!(
+            response["memories"][0]["current_heads"][0]["what_to_remember"],
+            body
+        );
+
+        // Keep the candidate rows and their diagnostics from the untrimmed recall.
+        // Measure the grown required material with the clock from this response.
+        let mut complete = small.clone();
+        complete["memories"] = response["memories"].clone();
+        complete["current_time"] = response["current_time"].clone();
+        assert_eq!(serde_json::to_vec(&complete).unwrap().len(), GOAL + extra);
         assert_eq!(response["candidates"], small["candidates"]);
         assert_eq!(response["candidate_counts"]["memories"], counts["memories"]);
         if extra == 0 {
@@ -3943,4 +3964,348 @@ fn fr_05_4_accepted_recall_keeps_its_candidate_limit_snapshot() {
             })
         );
     }
+}
+
+struct RuleRequests {
+    service: crate::store::service::StoreService,
+    _dir: tempfile::TempDir,
+}
+
+impl RuleRequests {
+    fn new() -> Self {
+        use crate::test_support::store_service::{deps, fixture};
+        let (dir, identity) = fixture();
+        let service = crate::store::service::StoreService::open(
+            identity,
+            deps(dir.path()),
+            &RequestControl::default(),
+        )
+        .unwrap();
+        Self { service, _dir: dir }
+    }
+
+    fn propose(&self, proposal: Value) -> agentlaw_flows::Result<Value> {
+        self.remember(json!({"memories":[proposal]}), &RequestControl::default())
+    }
+
+    fn remember(&self, fields: Value, control: &RequestControl) -> agentlaw_flows::Result<Value> {
+        use crate::protocol::CommandRequest;
+        use agentlaw_contracts::{parse_request, Request};
+        let input = json!({"action":"remember_this","remember_this":fields});
+        let Request::RememberThis(request) = parse_request(&input.to_string())? else {
+            panic!("Expected a remember request");
+        };
+        self.service
+            .command(CommandRequest::Remember(request), control)
+    }
+
+    fn save(&self, proposal: Value) -> Value {
+        let result = self.propose(proposal).unwrap();
+        assert_eq!(result["status"], "remembered", "{result}");
+        result
+    }
+
+    fn rule(&self, body: &str, condition: &str) -> Value {
+        self.save(json!({
+            "operation":"create","what_to_remember":body,"evidence":"Approved standing rule",
+            "applies_to":["user"],"is_rule":true,"rule_condition":condition
+        }))["results"][0]["memory_ref"]
+            .clone()
+    }
+
+    fn recall(&self, request: Value) -> Value {
+        self.service
+            .query(
+                crate::protocol::QueryRequest::Recall(serde_json::from_value(request).unwrap()),
+                &RequestControl::default(),
+            )
+            .unwrap()
+    }
+
+    fn head(&self, reference: &Value) -> Value {
+        let result = self.recall(json!({"memory_ids":[reference["memory_id"]]}));
+        assert_eq!(
+            result["memories"][0]["current_heads"][0]["memory_ref"],
+            *reference
+        );
+        result["memories"][0]["current_heads"][0].clone()
+    }
+}
+
+fn assert_condition_rows(result: &Value, expected: &[(&Value, &str)]) {
+    let groups = result["conditional_rules"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{result}"));
+    assert_eq!(groups.len(), 1, "{result}");
+    assert_eq!(groups[0]["applicability"], json!({"scope":["user"]}));
+    assert_eq!(groups[0].as_object().unwrap().len(), 2);
+    let rows = groups[0]["items"].as_array().unwrap();
+    assert_eq!(rows.len(), expected.len(), "{result}");
+    for (reference, condition) in expected {
+        assert!(
+            rows.contains(&json!([
+                reference["memory_id"],
+                reference["observed_version"],
+                condition
+            ])),
+            "{rows:?}"
+        );
+    }
+}
+
+#[test]
+fn fr_06_2_at20_n_lists_conditions_and_reads_selected_full_rules() {
+    let f = RuleRequests::new();
+    let always = "Record decisions.\n\nPreserve exceptions.";
+    let first_body = "Check release evidence.\n\nKeep the sign-off.";
+    let second_body = "Review restore instructions.\n\nRetain the previous snapshot.";
+    let a = f.rule(always, "always");
+    let b = f.rule(first_body, "Before publishing a build");
+    let c = f.rule(second_body, "When planning rollback");
+    let result = f.recall(
+        json!({"recall_for":"Verify the deployment and recovery plan","memory_candidate_limit":1}),
+    );
+    assert_eq!(
+        result["rules"],
+        json!([{"applicability":{"scope":["user"]},"items":[{"memory_id":a["memory_id"],"what_to_remember":always}]}])
+    );
+    assert_condition_rows(
+        &result,
+        &[
+            (&b, "Before publishing a build"),
+            (&c, "When planning rollback"),
+        ],
+    );
+
+    let exact = f.recall(json!({"memory_ids":[b["memory_id"],c["memory_id"]]}));
+    assert!(exact.get("rules").is_none(), "{exact}");
+    assert!(exact.get("conditional_rules").is_none(), "{exact}");
+    let memories = exact["memories"].as_array().unwrap();
+    assert_eq!(memories.len(), 2, "{exact}");
+    for (reference, body) in [(&b, first_body), (&c, second_body)] {
+        let memory = memories
+            .iter()
+            .find(|row| row["memory_id"] == reference["memory_id"])
+            .unwrap();
+        let heads = memory["current_heads"].as_array().unwrap();
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0]["memory_ref"], *reference);
+        assert_eq!(heads[0]["what_to_remember"], body);
+    }
+}
+
+#[test]
+fn fr_06_5_at20_o_tracks_current_always_body_bytes() {
+    let f = RuleRequests::new();
+    let body = "é".repeat(8192);
+    let boundary = f.save(json!({
+        "operation":"create","what_to_remember":body,"evidence":"Approved standing rule",
+        "applies_to":["user"],"is_rule":true
+    }));
+    assert!(boundary.get("rule_cleanup").is_none(), "{boundary}");
+    let reference = &boundary["results"][0]["memory_ref"];
+    let body = format!("{body}!");
+    let grown = f.save(json!({"operation":"evolve","parent_refs":[reference],"what_to_remember":body,"evidence":"Approved clarification"}));
+    let grown_ref = &grown["results"][0]["memory_ref"];
+    assert_ne!(grown_ref["observed_version"], reference["observed_version"]);
+    assert_eq!(grown["rule_cleanup"]["status"], "required");
+    assert_eq!(grown["rule_cleanup"]["threshold_bytes"], 16384);
+    assert_eq!(grown["rule_cleanup"]["always_body_bytes"], 16385);
+    let read = f.recall(json!({"memory_ids":[grown_ref["memory_id"]]}));
+    assert_eq!(read["rule_cleanup"], grown["rule_cleanup"]);
+    assert_eq!(
+        read["memories"][0]["current_heads"][0]["memory_ref"],
+        *grown_ref
+    );
+    assert_eq!(
+        read["memories"][0]["current_heads"][0]["what_to_remember"],
+        body
+    );
+    let control = RequestControl::default();
+    let prepared = f.remember(json!({"procedure":{"operation":"create","evidence_memory_ids":[grown_ref["memory_id"]]}}), &control).unwrap();
+    assert_eq!(prepared["status"], "authoring_required", "{prepared}");
+    let procedure = f.remember(json!({"authoring_ref":prepared["authoring_ref"],"procedure":{
+        "operation":"create","evidence_memory_ids":[grown_ref["memory_id"]],"applies_to":["user"],
+        "name":"Verify release evidence","use_when":"Before a release","instructions":"Read each approval.","evidence":"Observed release checks."
+    }}), &control).unwrap();
+    assert_eq!(procedure["status"], "remembered", "{procedure}");
+    let worksheet = f.save(json!({
+        "operation":"create","what_to_remember":"The release worksheet requires the standing rule.",
+        "evidence":"Observed dependency","applies_to":["user"],"required_memory_ids":[grown_ref["memory_id"]]
+    }));
+    let pending = f.propose(json!({
+        "operation":"evolve","parent_refs":[grown_ref],"what_to_remember":"Retain the approved release records.",
+        "evidence":"Draft revision for dependent review"
+    })).unwrap();
+    assert_eq!(pending["status"], "resolution_required", "{pending}");
+    let discarded = f
+        .remember(
+            json!({
+                "pending_batch_ref":pending["pending_batch_ref"],"pending_action":"discard",
+                "discard_reason":"User abandoned the draft.","user_confirmed":true
+            }),
+            &control,
+        )
+        .unwrap();
+    assert_eq!(discarded["status"], "discarded", "{discarded}");
+    let expected = &grown["rule_cleanup"];
+    assert_eq!(
+        [
+            &prepared["rule_cleanup"],
+            &procedure["rule_cleanup"],
+            &discarded["rule_cleanup"],
+        ],
+        [expected; 3],
+        "cleanup guidance for procedure authoring, procedure save, and pending discard"
+    );
+    f.save(json!({
+        "operation":"evolve","parent_refs":[worksheet["results"][0]["memory_ref"]],
+        "required_memory_ids":[],"evidence":"User removed the worksheet's required reference"
+    }));
+    let narrowed = f.save(json!({"operation":"evolve","parent_refs":[grown_ref],"rule_condition":"During release review","evidence":"Approved scope change"}));
+    assert!(narrowed.get("rule_cleanup").is_none(), "{narrowed}");
+    let narrowed_ref = &narrowed["results"][0]["memory_ref"];
+    let read = f.recall(json!({"memory_ids":[narrowed_ref["memory_id"]]}));
+    assert!(read.get("rule_cleanup").is_none(), "{read}");
+    assert_eq!(
+        read["memories"][0]["current_heads"][0]["rule_condition"],
+        "During release review"
+    );
+    assert_eq!(
+        read["memories"][0]["current_heads"][0]["memory_ref"],
+        *narrowed_ref
+    );
+    assert_eq!(
+        read["memories"][0]["current_heads"][0]["what_to_remember"],
+        body
+    );
+}
+
+#[test]
+fn fr_06_2_at20_p_rejects_invalid_conditions_before_publication() {
+    use agentlaw_contracts::parse_request;
+    let f = RuleRequests::new();
+    let body = "Keep the reviewed checklist.";
+    let reference = f.rule(body, "Before deployment");
+    let examples: Value = serde_json::from_str(include_str!(
+        "../../../../../docs/design/contracts/agentlaw-input.examples.json"
+    ))
+    .unwrap();
+    let mut sync = examples["examples"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|example| example["id"] == "sync-resolve-whole-solution")
+        .unwrap()["input"]
+        .clone();
+    sync.as_object_mut().unwrap().remove("action");
+    for (condition, valid) in [
+        ("", false),
+        (" \t\u{00a0}\u{feff}", false),
+        ("review\rnow", false),
+        ("review\nnow", false),
+        ("review\r\nnow", false),
+        ("  For a release review\t", true),
+    ] {
+        let mut solution = sync.clone();
+        solution["solution"]["units"][0]["rule_condition"] = json!(condition);
+        let sync_parse = parse_request(&json!({"action":"sync","sync":solution}).to_string());
+        let proposal = json!({"operation":"evolve","parent_refs":[reference],"rule_condition":condition,"evidence":"Approved condition update"});
+        let remember_input =
+            json!({"action":"remember_this","remember_this":{"memories":[proposal]}});
+        let remember_parse = parse_request(&remember_input.to_string());
+        let expected_error = if valid { None } else { Some("invalid_input") };
+        assert_eq!(
+            sync_parse.as_ref().err().map(|error| error.code.as_str()),
+            expected_error,
+            "sync solution: {condition:?}"
+        );
+        assert_eq!(
+            remember_parse
+                .as_ref()
+                .err()
+                .map(|error| error.code.as_str()),
+            expected_error,
+            "remember proposal: {condition:?}"
+        );
+        let remember = f.propose(proposal);
+        if valid {
+            let saved = remember.unwrap();
+            assert_eq!(saved["status"], "remembered", "{saved}");
+            let current = &saved["results"][0]["memory_ref"];
+            assert_eq!(f.head(current)["rule_condition"], condition);
+        } else {
+            assert_eq!(remember.unwrap_err().code, "invalid_input", "{condition:?}");
+            let head = f.head(&reference);
+            assert_eq!(head["what_to_remember"], body);
+            assert_eq!(head["rule_condition"], "Before deployment");
+        }
+    }
+}
+
+#[test]
+fn fr_06_2_at20_q_consolidation_requires_a_final_condition() {
+    let f = RuleRequests::new();
+    let a = f.rule("Check the deployment log.", "During rollout");
+    let b = f.rule("Retain the previous snapshot.", "During rollback");
+    let error = f
+        .propose(json!({
+            "operation":"consolidate","consolidation_refs":[a,b],
+            "what_to_remember":"Check the deployment log and retain the previous snapshot.",
+            "evidence":"Both source rules reviewed"
+        }))
+        .unwrap_err();
+    assert_eq!(error.code, "metadata_resolution_required", "{error:?}");
+    let details = error.details.unwrap();
+    let heads = details
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["path"] == "/memories/0/rule_condition")
+        .unwrap()["heads"]
+        .as_array()
+        .unwrap();
+    assert_eq!(heads.len(), 2);
+    for (reference, condition) in [(&a, "During rollout"), (&b, "During rollback")] {
+        assert!(
+            heads.contains(&json!({"memory_ref":reference,"value":condition})),
+            "{heads:?}"
+        );
+        assert_eq!(f.head(reference)["rule_condition"], condition);
+    }
+}
+
+#[test]
+fn fr_06_2_at20_w_repeated_purpose_receives_all_current_conditions() {
+    let f = RuleRequests::new();
+    let a = f.rule("Review deployment evidence.", "Before deployment");
+    let b = f.rule("Retain the previous snapshot.", "During rollback");
+    let purpose = json!({"recall_for":"Prepare the release"});
+    for _ in 0..2 {
+        let response = f.recall(purpose.clone());
+        assert_condition_rows(
+            &response,
+            &[(&a, "Before deployment"), (&b, "During rollback")],
+        );
+    }
+    let saved = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                f.save(json!({
+                "operation":"evolve","parent_refs":[a],
+                "rule_condition":"Before production deployment","evidence":"Approved scope change"
+            }))
+            })
+            .join()
+            .unwrap()
+    });
+    let updated = &saved["results"][0]["memory_ref"];
+    assert_ne!(updated["observed_version"], a["observed_version"]);
+    assert_condition_rows(
+        &f.recall(purpose),
+        &[
+            (updated, "Before production deployment"),
+            (&b, "During rollback"),
+        ],
+    );
 }

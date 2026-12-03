@@ -120,7 +120,9 @@ impl ReviewSource for ReadReview<'_, '_, '_> {
 
 trait Preparation {
     fn identity(&self) -> StoreIdentity;
-    fn request(&self) -> &RequestControl;
+    fn rule_cleanup(&self, _context: &RequestContext) -> Result<Option<Value>> {
+        Ok(None)
+    }
     fn context(&self, path: Option<&str>) -> Result<RequestContext>;
     fn project_catalog(&self, _project: Option<&str>) -> Result<Catalog> {
         source(Catalog::new(Vec::new()))
@@ -150,6 +152,14 @@ struct ReadPreparation<'a, 'b, 'c> {
     reuse: PieceVectorReuse,
 }
 impl Preparation for ReadPreparation<'_, '_, '_> {
+    fn rule_cleanup(&self, context: &RequestContext) -> Result<Option<Value>> {
+        let guard = source(self.ctx.source.read_snapshot())?;
+        let catalog = source(Catalog::new(source(guard.list_catalog())?))?;
+        let contexts = project_contexts(&catalog, context);
+        let inventory = RuleInventory::select(self.exact, &contexts)?;
+        current_rule_cleanup(&guard, &contexts, Some(inventory), self.ctx.request)
+    }
+
     fn project_catalog(&self, project: Option<&str>) -> Result<Catalog> {
         let guard = source(self.ctx.source.read_snapshot())?;
         if guard.position() != self.exact.position() {
@@ -181,9 +191,6 @@ impl Preparation for ReadPreparation<'_, '_, '_> {
             config_file: id.config_file.clone(),
         }
     }
-    fn request(&self) -> &RequestControl {
-        self.ctx.request
-    }
     fn context(&self, path: Option<&str>) -> Result<RequestContext> {
         let project_id = if let Some(path) = path {
             Some(
@@ -200,13 +207,7 @@ impl Preparation for ReadPreparation<'_, '_, '_> {
         } else {
             None
         };
-        Ok(RequestContext {
-            store_binding_id: self.ctx.identity.binding_id.clone(),
-            user_id: self.ctx.identity.user_id.clone(),
-            machine_id: self.ctx.identity.machine_id.clone(),
-            project_id,
-            connection_version: "1".into(),
-        })
+        Ok(self.ctx.identity.request_context(project_id))
     }
     fn load(&self, reference: &PendingBatchRef) -> Result<(Retained, String, Option<String>)> {
         self.ctx
@@ -524,7 +525,7 @@ pub fn prepare(
         }
         normalize_write_ids(&guard, &mut request)?
     };
-    let prepared = prepare_remember(
+    let mut prepared = prepare_remember(
         &mut ReadPreparation {
             ctx,
             exact,
@@ -533,6 +534,20 @@ pub fn prepare(
         },
         request,
     )?;
+    if let Prepared::Remember(plan) = &mut prepared {
+        if let Some(basis) = &mut plan.review_basis {
+            let guard = source(ctx.source.read_snapshot())?;
+            if guard.position() != exact.position() {
+                return Err(DomainError::new(
+                    "source_changed",
+                    "Source changed during preparation; retry.",
+                ));
+            }
+            let catalog = source(Catalog::new(source(guard.list_catalog())?))?;
+            let contexts = project_contexts(&catalog, &plan.retained.context);
+            basis.rules = Some(RuleInventory::select(exact, &contexts)?);
+        }
+    }
     if prefixes.is_empty() {
         Ok(prepared)
     } else {
@@ -619,7 +634,19 @@ pub(crate) enum PendingExpectation {
 pub struct RememberPlan {
     pub(crate) retained: Retained,
     pub(crate) expectation: PendingExpectation,
-    pub(crate) review_basis: Option<agentlaw_storage::ReadSet>,
+    pub(crate) review_basis: Option<ReviewedSource>,
+}
+pub(crate) struct ReviewedSource {
+    pub(crate) parents: agentlaw_storage::ReadSet,
+    pub(crate) rules: Option<RuleInventory>,
+}
+impl From<agentlaw_storage::ReadSet> for ReviewedSource {
+    fn from(parents: agentlaw_storage::ReadSet) -> Self {
+        Self {
+            parents,
+            rules: None,
+        }
+    }
 }
 pub struct DiscardPlan {
     pub(crate) reference: PendingBatchRef,
@@ -627,8 +654,24 @@ pub struct DiscardPlan {
 }
 pub struct AuthoringPlan {
     pub(crate) token: uuid::Uuid,
-    pub(crate) basis: String,
+    pub(crate) basis: AuthoringSource,
     pub(crate) response: Value,
+}
+/// Reviewed evidence and its owned body spools live until the authoring response is delivered.
+pub(crate) struct AuthoringSource {
+    pub(crate) fingerprint: String,
+    pub(crate) project_id: Option<String>,
+    pub(crate) streaming: crate::read::streaming::StreamedSelection,
+}
+#[cfg(test)]
+impl From<&str> for AuthoringSource {
+    fn from(fingerprint: &str) -> Self {
+        Self {
+            fingerprint: fingerprint.into(),
+            project_id: None,
+            streaming: Default::default(),
+        }
+    }
 }
 pub struct ProcedurePlan {
     pub(crate) token: String,
@@ -666,6 +709,9 @@ pub(crate) fn requires_overlap(
     p: &MemoryProposal,
     scope: &Applicability,
 ) -> bool {
+    if p.operation == Operation::DeleteMemory {
+        return false;
+    }
     p.operation == Operation::Create
         || p.parent_refs
             .iter()
@@ -773,6 +819,20 @@ fn mutations(
             .map(|r| r.memory_id.clone())
             .min()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if proposal.operation == Operation::DeleteMemory {
+            result.push(Mutation {
+                unit: CurrentUnit {
+                    entity_id: id,
+                    entity_type: "memory".into(),
+                    state: UnitState::Deleted {
+                        deletion_change_id: uuid::Uuid::new_v4().to_string(),
+                    },
+                },
+                expected_versions: refs.iter().map(|r| r.observed_version.clone()).collect(),
+                evidence: proposal.evidence.clone(),
+            });
+            continue;
+        }
         let mut relations: Vec<_> = proposal
             .related_memory_ids
             .iter()
@@ -823,6 +883,9 @@ fn mutations(
             }
         }
         let mut metadata = json!({"change_id":uuid::Uuid::new_v4().to_string(),"applicability":canonical_scope(a)?,"origin":{"machine_id":machine_id,"project_id":p.context.project_id,"user_id":user_id},"recorded_at_ms":now_ms(),"is_rule":proposal.is_rule.unwrap_or(false),"relations":relations,"work_targets":proposal.work_targets.clone().unwrap_or_default()});
+        if let Some(condition) = &proposal.rule_condition {
+            metadata["rule_condition"] = json!(condition);
+        }
         if let Some(v) = proposal.in_working_set {
             metadata["in_working_set"] = json!(v)
         }
@@ -1079,7 +1142,7 @@ fn prepare_remember(access: &mut impl Preparation, r: RememberRequest) -> Result
             return Ok(Prepared::Remember(RememberPlan {
                 retained,
                 expectation,
-                review_basis: Some(snapshot.publication_basis),
+                review_basis: Some(snapshot.publication_basis.into()),
             }));
         }
         Err(PreflightError::Located(error, details)) => {
@@ -1097,9 +1160,13 @@ fn prepare_remember(access: &mut impl Preparation, r: RememberRequest) -> Result
                     detail.value
                 })
                 .collect();
-            return Err(error.with_details(json!(details)));
+            return Err(error
+                .with_details(json!(details))
+                .with_rule_cleanup(access.rule_cleanup(&retained.context)?));
         }
-        Err(PreflightError::Domain(error)) => return Err(error),
+        Err(PreflightError::Domain(error)) => {
+            return Err(error.with_rule_cleanup(access.rule_cleanup(&retained.context)?));
+        }
     };
     for (proposal, scope) in prepared
         .proposals
@@ -1225,7 +1292,7 @@ fn prepare_remember(access: &mut impl Preparation, r: RememberRequest) -> Result
     Ok(Prepared::Remember(RememberPlan {
         retained,
         expectation,
-        review_basis: Some(snapshot.publication_basis),
+        review_basis: Some(snapshot.publication_basis.into()),
     }))
 }
 
@@ -1305,9 +1372,9 @@ fn prepare_procedure(access: &mut impl Preparation, r: &RememberRequest) -> Resu
             parents.extend(unit.heads().iter().cloned());
             Some(id)
         }
-        Operation::Consolidate => {
+        Operation::Consolidate | Operation::DeleteMemory => {
             return Err(DomainError::unsupported(
-                "Procedure consolidation is not an accepted operation.",
+                "Procedures support create and evolve.",
             ))
         }
     };
@@ -1408,13 +1475,13 @@ fn prepare_procedure(access: &mut impl Preparation, r: &RememberRequest) -> Resu
             }
             response["turn_instruction"]=json!("Inspect the retained submission and current evidence. Revise or resubmit the complete procedure using this fresh authoring_ref; the previous authorization is not reused.");
         }
-        let response =
-            snapshot
-                .streaming
-                .finish(response, &access.identity().local, access.request())?;
         return Ok(Prepared::Authoring(AuthoringPlan {
             token,
-            basis,
+            basis: AuthoringSource {
+                fingerprint: basis,
+                project_id: context.project_id,
+                streaming: snapshot.streaming,
+            },
             response,
         }));
     }

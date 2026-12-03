@@ -69,12 +69,15 @@ impl Store {
                             incoming.source_position.clone(),
                         )?;
                     }
-                    let heads = new.state["current_heads"]
+                    let mut heads = new.state["current_heads"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter_map(|h| h["change_id"].as_str().map(str::to_owned))
                         .collect::<Vec<_>>();
+                    if let Some(change) = new.state["deletion_change_id"].as_str() {
+                        heads.push(change.into());
+                    }
                     let mut required = old.state["current_heads"]
                         .as_array()
                         .into_iter()
@@ -83,6 +86,9 @@ impl Store {
                         .collect::<Vec<_>>();
                     if let Some(id) = old.state["consolidation_change_id"].as_str() {
                         required.push(id.into());
+                    }
+                    if let Some(change) = old.state["deletion_change_id"].as_str() {
+                        required.push(change.into());
                     }
                     for change in required {
                         if !incoming.is_ancestor_of_any(&change, &heads)? {
@@ -153,6 +159,7 @@ impl Store {
         staged.record(&staged.local.join("validation-required"), &true)?;
         let history = staged.spool_history_internal(true)?;
         let position = history.source_position.clone();
+        let mut merged_deletions = BTreeSet::new();
         for kind in ["memory", "procedure"] {
             let base = incoming.root.join("current").join(kind);
             if !base.exists() {
@@ -179,14 +186,40 @@ impl Store {
                         Err(e) => return Err(e),
                     };
                     let combined = if let Some(mut old) = old {
-                        if old.state["state"] == "redirect" || next.state["state"] == "redirect" {
+                        if old.state["state"] == "deleted"
+                            || next.state["state"] == "deleted"
+                            || old.state["state"] == "redirect"
+                            || next.state["state"] == "redirect"
+                        {
+                            let deletion =
+                                old.state["state"] == "deleted" || next.state["state"] == "deleted";
                             if old.state == next.state {
+                                old
+                            } else if deletion
+                                && state_descends_from(&history, &next.state, &old.state)?
+                            {
+                                if next.state["state"] == "deleted" {
+                                    merged_deletions.insert(id.to_owned());
+                                }
+                                next
+                            } else if deletion
+                                && state_descends_from(&history, &old.state, &next.state)?
+                            {
+                                if old.state["state"] == "deleted" {
+                                    merged_deletions.insert(id.to_owned());
+                                }
                                 old
                             } else {
                                 let relative = format!("current/{kind}/{}/{}.md", &id[..2], id);
                                 let mut conflict = import_conflict::capture(
                                     &conflict_dir,
-                                    "redirect",
+                                    if old.state["state"] == "deleted"
+                                        || next.state["state"] == "deleted"
+                                    {
+                                        "deletion"
+                                    } else {
+                                        "redirect"
+                                    },
                                     &relative,
                                     &staged.root.join(&relative),
                                     &incoming.root.join(&relative),
@@ -247,6 +280,19 @@ impl Store {
                         kind,
                     )?;
                 }
+            }
+        }
+        if !merged_deletions.is_empty() {
+            let referenced = staged.required_deletion_targets_locked(&merged_deletions, &[])?;
+            for id in referenced {
+                let relative = format!("current/memory/{}/{}.md", &id[..2], id);
+                conflicts.push(import_conflict::capture(
+                    &conflict_dir,
+                    "deletion",
+                    &relative,
+                    &self.root.join(&relative),
+                    &incoming.root.join(&relative),
+                )?);
             }
         }
         if self.generation()? != active_generation || incoming.generation()? != incoming_generation
@@ -566,6 +612,36 @@ fn copy_canonical(
     }
     Ok(())
 }
+fn state_descends_from(
+    history: &history_spool::HistorySpool,
+    result: &Value,
+    prior: &Value,
+) -> Result<bool> {
+    fn changes(state: &Value) -> Vec<String> {
+        state
+            .get("deletion_change_id")
+            .or_else(|| state.get("consolidation_change_id"))
+            .and_then(Value::as_str)
+            .into_iter()
+            .chain(
+                state["current_heads"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|head| head["change_id"].as_str()),
+            )
+            .map(str::to_owned)
+            .collect()
+    }
+    let heads = changes(result);
+    for parent in changes(prior) {
+        if !history.is_ancestor_of_any(&parent, &heads)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn write_acquired(path: &Path, current: &acquire::AcquiredCurrent, kind: &str) -> Result<()> {
     fs::create_dir_all(
         path.parent()

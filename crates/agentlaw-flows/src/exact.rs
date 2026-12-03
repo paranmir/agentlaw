@@ -467,6 +467,21 @@ impl DeltaErrorPolicy {
     }
 }
 
+pub(crate) fn current_identity(path: &str) -> Result<Option<(&str, &str)>> {
+    let kind = if path.starts_with("current/memory/") {
+        "memory"
+    } else if path.starts_with("current/procedure/") {
+        "procedure"
+    } else {
+        return Ok(None);
+    };
+    let id = Path::new(path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| DomainError::new("source_corrupt", "Invalid publication path."))?;
+    Ok(Some((kind, id)))
+}
+
 pub struct ExactSnapshot {
     pinned: PinnedProjection,
     delta_errors: DeltaErrorPolicy,
@@ -788,19 +803,9 @@ impl ExactSnapshot {
                 .read_published_paths(&cursor, 1024)
                 .map_err(|error| self.delta_errors.source(error))?;
             for path in page.canonical_paths {
-                let kind = if path.starts_with("current/memory/") {
-                    "memory"
-                } else if path.starts_with("current/procedure/") {
-                    "procedure"
-                } else {
+                let Some((kind, id)) = current_identity(&path)? else {
                     continue;
                 };
-                let id = Path::new(&path)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .ok_or_else(|| {
-                        DomainError::new("source_corrupt", "Invalid publication path.")
-                    })?;
                 identities.insert((kind.to_owned(), id.to_owned()));
                 if identities.len() > budget.max_identities as usize {
                     return Err(self
@@ -1708,7 +1713,14 @@ fn acquired_unit(acquired: &agentlaw_storage::acquire::AcquiredCurrent) -> Resul
     }]
     .as_str()
     .ok_or_else(|| DomainError::new("source_corrupt", "Missing acquired ID."))?;
-    let state = if v["state"] == "redirect" {
+    let state = if v["state"] == "deleted" {
+        UnitState::Deleted {
+            deletion_change_id: v["deletion_change_id"]
+                .as_str()
+                .ok_or_else(|| DomainError::new("source_corrupt", "Missing deletion change."))?
+                .into(),
+        }
+    } else if v["state"] == "redirect" {
         UnitState::Redirect {
             redirect_to: v["redirect_to"]
                 .as_str()
@@ -1919,6 +1931,10 @@ fn apply_unit(
             &format!("DELETE FROM {table} WHERE {key}=?1"),
             [&unit.entity_id],
         ))?;
+    }
+    if matches!(unit.state, UnitState::Deleted { .. }) {
+        db(tx.execute("DELETE FROM exact_units WHERE id=?1", [&unit.entity_id]))?;
+        return Ok(());
     }
     let redirect = match &unit.state {
         UnitState::Redirect { redirect_to, .. } => Some(redirect_to),

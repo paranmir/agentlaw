@@ -1333,3 +1333,270 @@ fn check_sync_prefix_resolution(use_local_tail: bool) {
         json!([required]),
     );
 }
+
+#[test]
+fn fr_06_5_at20_z_delete_conflict_preserves_both_branches_until_approved_resolution() {
+    use crate::protocol::CommandRequest;
+    use agentlaw_contracts::Request;
+
+    const DELETE: &str = "I approve deletion of the old release guidance.";
+    const EDIT: &str = "I verified the amended release guidance.";
+    const KEEP_DELETED: &str = "I approve keeping the deletion after reviewing the remote edit.";
+    const RESTORE: &str = "I approve restoration to preserve the required release reference.";
+    const REMOTE_BODY: &str = "Read the amended release guidance.";
+
+    // Data specification §3.2 defines three length-prefixed byte strings.
+    let expected_digest = |memory_id: &str, deletion_change_id: &str| {
+        use sha2::{Digest, Sha256};
+        let memory = uuid::Uuid::parse_str(memory_id).unwrap();
+        let deletion = uuid::Uuid::parse_str(deletion_change_id).unwrap();
+        let mut hash = Sha256::new();
+        for bytes in [
+            b"agentlaw-memory-deleted-v1".as_slice(),
+            memory.as_bytes(),
+            deletion.as_bytes(),
+        ] {
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        }
+        format!("{:x}", hash.finalize())
+    };
+
+    for with_dependent in [false, true] {
+        let f = Fixture::new();
+        let base = f.store.read_current(&f.id).unwrap();
+        let base_ref = &base.references().unwrap()[0];
+        let base_change = &base.heads()[0].metadata["change_id"];
+        let other_machine = uid();
+        let dependent = uid();
+        let remote_change = if with_dependent {
+            base_change.clone()
+        } else {
+            json!(uid())
+        };
+        f.remote_write_with(|remote| {
+            let mut changed = unit(
+                if with_dependent { &dependent } else { &f.id },
+                &other_machine,
+                if with_dependent {
+                    "Follow the required release guidance."
+                } else {
+                    REMOTE_BODY
+                },
+            );
+            let UnitState::Live { heads } = &mut changed.state else {
+                unreachable!()
+            };
+            if with_dependent {
+                heads[0].metadata["relations"] =
+                    json!([{"kind":"required","target_memory_id":f.id}]);
+            } else {
+                heads[0].metadata["change_id"] = remote_change.clone();
+            }
+            remote
+                .publish(
+                    &uid(),
+                    vec![Mutation {
+                        unit: changed,
+                        expected_versions: if with_dependent {
+                            vec![]
+                        } else {
+                            vec![base_ref.observed_version.clone()]
+                        },
+                        evidence: EDIT.into(),
+                    }],
+                )
+                .unwrap();
+        });
+        let remote_tip = || git::text(&f.remote, &["rev-parse", "refs/heads/main"]).unwrap();
+        let incoming_tip = remote_tip();
+
+        let service = sync_service(&f);
+        let request = json!({"action":"remember_this","remember_this":{"memories":[{
+            "operation":"delete_memory","parent_refs":[base_ref],"evidence":DELETE
+        }]}});
+        let Request::RememberThis(request) =
+            agentlaw_contracts::parse_request(&request.to_string()).unwrap()
+        else {
+            panic!("expected remember_this");
+        };
+        let control = RequestControl::default();
+        let saved = service
+            .command(CommandRequest::Remember(request), &control)
+            .unwrap();
+        assert_eq!(saved["status"], "remembered", "{saved}");
+        drop(service);
+
+        let local_before = f.store.read_current(&f.id).unwrap();
+        let local_history = f.store.history(&f.id).unwrap();
+        let deleted = local_history
+            .iter()
+            .find(|change| change.evidence == DELETE)
+            .unwrap();
+        assert_eq!(deleted.metadata["operation_kind"], "delete_memory");
+        let deletion_change = &deleted.metadata["change_id"];
+        let verify_unresolved = || {
+            assert_eq!(f.store.read_current(&f.id).unwrap(), local_before);
+            assert_eq!(f.store.history(&f.id).unwrap().len(), local_history.len());
+            assert_eq!(remote_tip(), incoming_tip);
+        };
+
+        let conflict = f.start(RequestControl::default());
+        assert_eq!(conflict["status"], "needs_resolution", "{conflict:#}");
+        verify_unresolved();
+        let packet = &conflict["resolution_packet"];
+        let inputs = packet["inputs"].as_object().unwrap();
+        let handle = |change_id: &Value, evidence: &str, body: &str| {
+            inputs
+                .iter()
+                .find(|(_, input)| {
+                    input["entity_id"] == f.id
+                        && input["metadata"]["change_id"] == *change_id
+                        && input["evidence"] == evidence
+                        && input["body"] == body
+                })
+                .unwrap_or_else(|| panic!("missing branch input: {change_id}, {packet:#}"))
+                .0
+        };
+        let deleted_handle = inputs
+            .iter()
+            .find(|(_, input)| input["entity_id"] == f.id && input["evidence"] == DELETE)
+            .unwrap_or_else(|| panic!("missing deletion input: {packet:#}"))
+            .0;
+        let live_handle = if with_dependent {
+            handle(&remote_change, "isolated sync test", "base")
+        } else {
+            handle(&remote_change, EDIT, REMOTE_BODY)
+        };
+        let parents = [deleted_handle, live_handle];
+        let dependents = packet["dependents"].as_array().unwrap();
+        if with_dependent {
+            assert!(dependents.contains(&json!(dependent)), "{packet:#}");
+        }
+        let dispositions: Vec<_> = dependents
+            .iter()
+            .map(|identity| {
+                json!({
+                    "identity":identity, "disposition":"unchanged",
+                    "evidence":"Retain the referencing memory and its required reference."
+                })
+            })
+            .collect();
+        let resolve =
+            |stage: &Value, units: Value, deletions: Value| {
+                f.request(json!({
+                "command":"resolve","operation_id":stage["operation_id"],
+                "expected_revision":stage["revision"],"request_id":uid(),
+                "solution":{"units":units,"deletions":deletions,"redirects":[],"projects":[],
+                    "dependent_dispositions":dispositions}
+            }), RequestControl::default())
+            };
+        let delete = |evidence| json!([{"target":f.id,"derived_from":parents,"evidence":evidence}]);
+        let (result, approval) = if with_dependent {
+            let rejected = resolve(
+                &conflict,
+                json!([]),
+                delete("Keep deletion and retain the required reference."),
+            );
+            assert_eq!(rejected["status"], "solution_rejected", "{rejected:#}");
+            verify_unresolved();
+            let restored = resolve(
+                &rejected,
+                json!([{
+                    "target":f.id,"metadata_from":live_handle,"derived_from":parents,
+                    "body":"base","evidence":RESTORE
+                }]),
+                json!([]),
+            );
+            (restored, RESTORE)
+        } else {
+            (
+                resolve(&conflict, json!([]), delete(KEEP_DELETED)),
+                KEEP_DELETED,
+            )
+        };
+        assert_eq!(result["status"], "completed_for_cutoff", "{result:#}");
+
+        let delivered = checkout(
+            &f.store,
+            &f.remote,
+            &remote_tip(),
+            f._temp.path(),
+            "delivered",
+        )
+        .unwrap()
+        .open(&f.store)
+        .unwrap();
+        let local_final = f.store.read_current(&f.id).unwrap();
+        assert_eq!(delivered.read_current(&f.id).unwrap(), local_final);
+        let mut branches = vec![deletion_change.clone(), remote_change.clone()];
+        branches.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        for replica in [&f.store, &delivered] {
+            let history = replica.history(&f.id).unwrap();
+            let resolution = history
+                .iter()
+                .find(|change| change.evidence == approval)
+                .unwrap();
+            let mut parents = resolution.metadata["parent_change_ids"]
+                .as_array()
+                .unwrap()
+                .clone();
+            parents.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            assert_eq!(parents, branches);
+            let deletion_parent = history
+                .iter()
+                .find(|change| change.metadata["change_id"] == *deletion_change)
+                .unwrap();
+            assert_eq!(deletion_parent.evidence, DELETE);
+            assert_eq!(deletion_parent.metadata["operation_kind"], "delete_memory");
+            assert_eq!(
+                deletion_parent.metadata["result_state_digest"],
+                expected_digest(&f.id, deletion_change.as_str().unwrap())
+            );
+            assert!(history
+                .iter()
+                .any(|change| change.metadata["change_id"] == remote_change
+                    && change.evidence
+                        == if with_dependent {
+                            "isolated sync test"
+                        } else {
+                            EDIT
+                        }));
+            if with_dependent {
+                let restored = replica.read_current(&f.id).unwrap();
+                let [head] = restored.heads() else {
+                    panic!("expected one live result head: {restored:?}");
+                };
+                assert_eq!(head.body, "base");
+                assert_eq!(head.metadata["change_id"], resolution.metadata["change_id"]);
+                let references = restored.references().unwrap();
+                let [reference] = references.as_slice() else {
+                    panic!("expected one live result reference: {references:?}");
+                };
+                assert_eq!(reference.memory_id, f.id);
+                assert_eq!(
+                    resolution.metadata["observed_version"],
+                    reference.observed_version
+                );
+                assert_ne!(reference.observed_version, base_ref.observed_version);
+                let current = replica.read_current(&dependent).unwrap();
+                assert_eq!(
+                    current.heads()[0].metadata["relations"],
+                    json!([{"kind":"required","target_memory_id":f.id}])
+                );
+            } else {
+                let deleted = replica.read_current(&f.id).unwrap();
+                let UnitState::Deleted { deletion_change_id } = deleted.state else {
+                    panic!("expected deleted current: {deleted:?}");
+                };
+                assert_eq!(resolution.metadata["change_id"], deletion_change_id);
+                assert_eq!(resolution.metadata["operation_kind"], "delete_memory");
+                assert_eq!(resolution.metadata["metadata_after"]["state"], "deleted");
+                assert_eq!(
+                    resolution.metadata["result_state_digest"],
+                    expected_digest(&f.id, &deletion_change_id)
+                );
+            }
+        }
+    }
+}

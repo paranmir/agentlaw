@@ -287,6 +287,13 @@ pub(super) fn fit_response(
     let goal = PREVIEW_GOAL.min(limit);
     let wrap = |partial: Value| {
         if let Some(mut result) = outer.cloned() {
+            let mut partial = partial;
+            if let Some(cleanup) = partial
+                .as_object_mut()
+                .and_then(|object| object.remove("rule_cleanup"))
+            {
+                result["rule_cleanup"] = cleanup;
+            }
             result["partial_recall"] = partial;
             result
         } else {

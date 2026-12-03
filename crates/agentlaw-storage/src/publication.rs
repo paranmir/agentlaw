@@ -90,6 +90,23 @@ impl Store {
         let _l = self.lock()?;
         self.recover_locked()?;
         let mut prior = self.ensure_clean()?;
+        let deletions: BTreeSet<_> = mutations
+            .iter()
+            .filter(|m| matches!(m.unit.state, UnitState::Deleted { .. }))
+            .map(|m| m.unit.entity_id.clone())
+            .collect();
+        let check_required_references = || -> Result<()> {
+            if !deletions.is_empty()
+                && !self
+                    .required_deletion_targets_locked(&deletions, &mutations)?
+                    .is_empty()
+            {
+                return Err(Error::DeletionBlocked(
+                    "Remove required references before deletion.",
+                ));
+            }
+            Ok(())
+        };
         let mut request_hash = Sha256::new();
         serde_json::to_writer(&mut request_hash, &mutations)?;
         let request_digest = format!("{:x}", request_hash.finalize());
@@ -104,6 +121,7 @@ impl Store {
             if dir.join("published").exists() {
                 return Ok(m.receipt);
             }
+            check_required_references()?;
             self.validate_mutation_projects_locked(&mutations)?;
             self.validate_prefixes_locked(prefix_conditions)?;
             if let Some(read_set) = read_set {
@@ -140,6 +158,8 @@ impl Store {
             self.redo(&dir, &m, fault)?;
             return Ok(m.receipt);
         }
+        check_required_references()?;
+
         self.validate_mutation_projects_locked(&mutations)?;
         self.validate_prefixes_locked(prefix_conditions)?;
         if expected_generation.is_some_and(|g| g != prior) {
@@ -157,11 +177,16 @@ impl Store {
             return Err(Error::CancelledBeforeDecision);
         }
         self.admit_mutations(operation_id, &mutations, limits)?;
-        let proposed_ids = mutations
+        let mut proposed_ids = mutations
             .iter()
             .flat_map(|m| m.unit.heads())
             .map(|h| change_id(h).map(str::to_owned))
             .collect::<Result<BTreeSet<_>>>()?;
+        for mutation in &mutations {
+            if let UnitState::Deleted { deletion_change_id } = &mutation.unit.state {
+                proposed_ids.insert(deletion_change_id.clone());
+            }
+        }
         journal::reject_existing_changes(self, &proposed_ids)?;
         fs::create_dir_all(&dir)?;
         let mut targets = Vec::new();
@@ -202,6 +227,37 @@ impl Store {
             }
         }
         for mutation in &mutations {
+            if matches!(mutation.unit.state, UnitState::Deleted { .. }) {
+                let old = old_units
+                    .get(&mutation.unit.entity_id)
+                    .ok_or_else(|| Error::NotFound(mutation.unit.entity_id.clone()))?;
+                let mut parents: Vec<_> = old
+                    .references()?
+                    .into_iter()
+                    .map(|reference| reference.observed_version)
+                    .collect();
+                let mut expected = mutation.expected_versions.clone();
+                parents.sort();
+                expected.sort();
+                if parents.is_empty() || parents != expected {
+                    return Err(Error::HeadsChanged(vec![mutation.unit.entity_id.clone()]));
+                }
+                if old
+                    .heads()
+                    .iter()
+                    .any(|head| head.metadata["in_working_set"] == true)
+                {
+                    return Err(Error::DeletionBlocked(
+                        "Close the active Task before deleting it.",
+                    ));
+                }
+            }
+            if old_units
+                .get(&mutation.unit.entity_id)
+                .is_some_and(|old| matches!(old.state, UnitState::Deleted { .. }))
+            {
+                return Err(Error::HeadsChanged(vec![mutation.unit.entity_id.clone()]));
+            }
             if let UnitState::Redirect {
                 redirect_to,
                 consolidation_change_id,
@@ -278,6 +334,18 @@ impl Store {
                     })?);
                 }
             }
+            if let UnitState::Deleted { deletion_change_id } = &unit.state {
+                if !changes.insert(deletion_change_id.clone()) {
+                    return Err(Error::PublicationInvariant("duplicate new change"));
+                }
+                history.extend(deletion_frames(
+                    &unit.entity_id,
+                    deletion_change_id,
+                    &parent_units,
+                    &mutation.evidence,
+                    &self.writer_id()?,
+                )?);
+            }
             for head in unit.heads() {
                 if !changes.insert(change_id(head)?.to_owned()) {
                     return Err(Error::PublicationInvariant("duplicate new change"));
@@ -302,6 +370,8 @@ impl Store {
         }
         let _l = self.lock()?;
         self.recover_locked()?;
+        check_required_references()?;
+
         self.validate_mutation_projects_locked(&mutations)?;
         self.validate_prefixes_locked(prefix_conditions)?;
         if let Some(read_set) = read_set {

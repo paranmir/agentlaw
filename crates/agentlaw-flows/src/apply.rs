@@ -64,17 +64,11 @@ pub fn apply(ctx: &mut LaneCtx<'_>, prepared: Prepared) -> Result<Applied> {
                     "Pending state changed.",
                 ));
             }
-            Ok(Applied::Response(
-                json!({"status":"discarded","pending_batch_ref":plan.reference}),
-            ))
+            let mut result = json!({"status":"discarded","pending_batch_ref":plan.reference});
+            attach_rule_cleanup(ctx, None, &retained.context, None, &mut result);
+            Ok(Applied::Response(result))
         }
-        Prepared::Authoring(plan) => {
-            sql(ctx.control.connection.execute(
-                "INSERT INTO authoring(token,binding,basis) VALUES(?1,?2,?3)",
-                params![plan.token.to_string(), ctx.identity.binding_id, plan.basis],
-            ))?;
-            Ok(Applied::Response(plan.response))
-        }
+        Prepared::Authoring(plan) => apply_authoring(ctx, plan, None),
         Prepared::Procedure(plan) => {
             ensure_subject_idle(
                 &ctx.control.connection,
@@ -94,7 +88,8 @@ pub fn apply(ctx: &mut LaneCtx<'_>, prepared: Prepared) -> Result<Applied> {
             }
             sql(tx.execute("INSERT INTO authoring_executions(token,binding,operation,generation,mutation,submission,status) VALUES(?1,?2,?3,?4,?5,?6,'pending')", params![plan.token, ctx.identity.binding_id, plan.operation_id.to_string(), plan.generation.to_string(), encode(&plan.mutation)?, plan.submission]))?;
             sql(tx.commit())?;
-            let result = publish_procedure(
+            let context = procedure_context(ctx, &plan.mutation);
+            let mut result = publish_procedure(
                 ctx,
                 &plan.token,
                 &plan.operation_id.to_string(),
@@ -102,6 +97,7 @@ pub fn apply(ctx: &mut LaneCtx<'_>, prepared: Prepared) -> Result<Applied> {
                 plan.mutation,
                 &plan.submission,
             )?;
+            attach_rule_cleanup(ctx, None, &context, None, &mut result);
             Ok(Applied::Response(result))
         }
         Prepared::Connect(plan) => {
@@ -412,6 +408,13 @@ pub(crate) fn publish_retained_parts(
             ))?;
             Ok(result)
         }
+        Err(agentlaw_storage::Error::DeletionBlocked(reason)) => {
+            let old = retained.batch.reference.observed_version.clone();
+            let error = DomainError::new("invalid_input", reason);
+            transition_to_review(&mut retained, vec![to_value(&error)?]);
+            save_pending_parts(connection, &retained, Some(&old))?;
+            Err(error)
+        }
         Err(agentlaw_storage::Error::ProjectScopeChanged) => {
             let error = project_scope_changed();
             let old = retained.batch.reference.observed_version.clone();
@@ -670,6 +673,40 @@ fn stale_parent_issues(
     Ok(issues)
 }
 
+pub(crate) fn interrupted_deletion(
+    store: &agentlaw_storage::Store,
+    operation: &str,
+    retained: &Retained,
+) -> Result<bool> {
+    if !retained
+        .mutations
+        .iter()
+        .any(|m| matches!(m.unit.state, UnitState::Deleted { .. }))
+    {
+        return Ok(false);
+    }
+    use agentlaw_storage::PublicationEvidence;
+    match source(
+        store
+            .owned_published_reader()
+            .publication_evidence(operation),
+    )? {
+        PublicationEvidence::Undecided => Ok(true),
+        PublicationEvidence::Published | PublicationEvidence::Decided => Ok(false),
+        PublicationEvidence::Inconclusive => Err(DomainError::new(
+            "recovery_required",
+            "Cannot verify the deletion publication decision.",
+        )),
+    }
+}
+pub(crate) fn retain_interrupted_deletion(retained: &mut Retained) {
+    transition_to_review(
+        retained,
+        vec![
+            json!({"code":"publication_interrupted","message":"Deletion was interrupted before its durable decision. Review the retained batch before resubmitting."}),
+        ],
+    );
+}
 fn transition_to_review(retained: &mut Retained, issues: Vec<Value>) {
     retained.operation_id = None;
     retained.expected_generation = None;
@@ -705,11 +742,11 @@ fn apply_remember(
     if !plan.retained.issues.is_empty() {
         if let Some(basis) = &plan.review_basis {
             let validation = if let Some(guard) = guarded {
-                guard.validate_read_set(basis)
+                guard.validate_read_set(&basis.parents)
             } else {
                 let reader = ctx.source.owned_published_reader();
                 let guard = source(reader.read_snapshot())?;
-                guard.validate_read_set(basis)
+                guard.validate_read_set(&basis.parents)
             };
             match validation {
                 Ok(()) => {}
@@ -725,12 +762,91 @@ fn apply_remember(
         }
     }
     save_pending(ctx, &plan.retained, old)?;
-    let response = if plan.retained.issues.is_empty() {
+    let context = plan.retained.context.clone();
+    let mut response = if plan.retained.issues.is_empty() {
         publish_retained(ctx, plan.retained)?
     } else {
         crate::prepare::pending_response(&plan.retained, "resolution_required")
     };
+    attach_rule_cleanup(
+        ctx,
+        guarded,
+        &context,
+        plan.review_basis.and_then(|basis| basis.rules),
+        &mut response,
+    );
     Ok(Applied::Response(response))
+}
+
+fn apply_authoring(
+    ctx: &LaneCtx<'_>,
+    plan: crate::prepare::AuthoringPlan,
+    guard: Option<agentlaw_storage::published::SourceReadGuard<'_>>,
+) -> Result<Applied> {
+    sql(ctx.control.connection.execute(
+        "INSERT INTO authoring(token,binding,basis) VALUES(?1,?2,?3)",
+        params![
+            plan.token.to_string(),
+            ctx.identity.binding_id,
+            plan.basis.fingerprint
+        ],
+    ))?;
+    let context = ctx.identity.request_context(plan.basis.project_id);
+    let mut response = plan.response;
+    attach_rule_cleanup(ctx, guard.as_ref(), &context, None, &mut response);
+    drop(guard);
+    let delivered = plan
+        .basis
+        .streaming
+        .finish(response, &ctx.identity.local, ctx.request)?;
+    Ok(Applied::Response(delivered))
+}
+
+fn procedure_context(ctx: &LaneCtx<'_>, mutation: &agentlaw_storage::Mutation) -> RequestContext {
+    let project = mutation
+        .unit
+        .heads()
+        .first()
+        .and_then(|head| head.metadata["origin"]["project_id"].as_str());
+    ctx.identity.request_context(project.map(str::to_owned))
+}
+
+fn attach_rule_cleanup(
+    ctx: &LaneCtx<'_>,
+    guarded: Option<&agentlaw_storage::published::SourceReadGuard<'_>>,
+    context: &RequestContext,
+    inventory: Option<RuleInventory>,
+    response: &mut Value,
+) {
+    match read_rule_cleanup(ctx, guarded, context, inventory) {
+        Ok(Some(cleanup)) => response["rule_cleanup"] = cleanup,
+        Ok(None) => {}
+        Err(_) => response["rule_cleanup"] = json!({"status":"unavailable"}),
+    }
+}
+
+fn read_rule_cleanup(
+    ctx: &LaneCtx<'_>,
+    guarded: Option<&agentlaw_storage::published::SourceReadGuard<'_>>,
+    context: &RequestContext,
+    inventory: Option<RuleInventory>,
+) -> Result<Option<Value>> {
+    ctx.request.check()?;
+    let reader = ctx.source.owned_published_reader();
+    let acquired;
+    let guard = if let Some(guard) = guarded {
+        guard
+    } else {
+        acquired = source(reader.read_snapshot())?;
+        &acquired
+    };
+    let catalog = source(agentlaw_storage::catalog::Catalog::new(source(
+        guard.list_catalog(),
+    )?))?;
+    let contexts = project_contexts(&catalog, context);
+    let cleanup = current_rule_cleanup(guard, &contexts, inventory, ctx.request)?;
+    ctx.request.check()?;
+    Ok(cleanup)
 }
 
 fn apply_with_prefixes(
@@ -742,8 +858,10 @@ fn apply_with_prefixes(
         .iter()
         .map(|input| input.condition.clone())
         .collect();
+    let mut inventory = None;
     let (operation, subject, execution) = match plan {
         Prepared::Remember(plan) if plan.retained.issues.is_empty() => {
+            inventory = plan.review_basis.and_then(|basis| basis.rules);
             let old_version = match plan.expectation {
                 PendingExpectation::New => None,
                 PendingExpectation::Version(version) => Some(version),
@@ -781,6 +899,7 @@ fn apply_with_prefixes(
                 .map_err(|error| prefix_error(error, &prefixes))?;
             return match other {
                 Prepared::Remember(plan) => apply_remember(ctx, plan, Some(&guard)),
+                Prepared::Authoring(plan) => apply_authoring(ctx, plan, Some(guard)),
                 other => apply(ctx, other),
             };
         }
@@ -833,6 +952,10 @@ fn apply_with_prefixes(
             }
         }
     }
+    let context = match &execution {
+        PrefixExecution::Remember { retained, .. } => retained.context.clone(),
+        PrefixExecution::Procedure { mutation, .. } => procedure_context(ctx, mutation),
+    };
     let intent = PrefixIntent {
         execution,
         prefixes,
@@ -842,7 +965,7 @@ fn apply_with_prefixes(
         params![binding, operation, subject, encode(&intent)?],
     ))?;
     sql(tx.commit())?;
-    finish_prefix_execution(
+    let mut response = finish_prefix_execution(
         ctx.source,
         connection,
         binding,
@@ -850,8 +973,9 @@ fn apply_with_prefixes(
         &operation,
         intent,
     )
-    .map(Applied::Response)
-    .map_err(PrefixRunError::into_domain)
+    .map_err(PrefixRunError::into_domain)?;
+    attach_rule_cleanup(ctx, None, &context, inventory, &mut response);
+    Ok(Applied::Response(response))
 }
 
 fn delete_prefix_execution(
@@ -1050,12 +1174,14 @@ fn finish_prefix_execution(
             | agentlaw_storage::Error::Stale(_)
             | agentlaw_storage::Error::CancelledBeforeDecision
             | agentlaw_storage::Error::CoverageLost
+            | agentlaw_storage::Error::DeletionBlocked(_)
             | agentlaw_storage::Error::ProjectScopeChanged),
         ) => {
             let error = match error {
                 agentlaw_storage::Error::Stale(_) | agentlaw_storage::Error::CoverageLost => DomainError::new("source_changed", "Source changed before publication.")
                     .with_next_action("Inspect current heads and review the proposed changes before resubmitting."),
                 agentlaw_storage::Error::CancelledBeforeDecision => prefix_publication_cancelled(),
+                agentlaw_storage::Error::DeletionBlocked(reason) => DomainError::new("invalid_input",reason),
                 other => prefix_error(other, &intent.prefixes),
             };
             return Err(reject_prefix_execution(
@@ -1139,14 +1265,25 @@ pub(crate) fn recover_prefix_executions(
         sql(rows.collect::<std::result::Result<Vec<_>, _>>())?
     };
     for (operation, payload) in pending {
-        match finish_prefix_execution(
-            store,
-            connection,
-            binding,
-            request,
-            &operation,
-            decode(&payload)?,
-        ) {
+        let mut intent: PrefixIntent = decode(&payload)?;
+        if let PrefixExecution::Remember {
+            retained,
+            old_version,
+        } = &mut intent.execution
+        {
+            if interrupted_deletion(store, &operation, retained)? {
+                retain_interrupted_deletion(retained);
+                save_prefix_review(
+                    connection,
+                    binding,
+                    &operation,
+                    retained,
+                    old_version.as_deref(),
+                )?;
+                continue;
+            }
+        }
+        match finish_prefix_execution(store, connection, binding, request, &operation, intent) {
             Ok(_) | Err(PrefixRunError::Rejected(_)) => {}
             Err(PrefixRunError::ParentRereadFailed(error)) => {
                 use std::io::Write;
@@ -1165,10 +1302,18 @@ pub(crate) fn recover_prefix_executions(
 }
 
 fn remember_receipt(retained: &Retained, receipt: &PublishReceipt) -> Result<Value> {
-    let results=retained.mutations.iter().filter(|m|matches!(m.unit.state,UnitState::Live{..})).enumerate().map(|(index,m)| {
-                let reference=receipt.references.iter().find(|r|r.memory_id==m.unit.entity_id).ok_or_else(||DomainError::new("publication_receipt_incomplete","Published receipt lacks a proposal destination; preserve retained execution and inspect source."))?;
-                Ok(json!({"proposal_index":index,"memory_ref":{"memory_id":reference.memory_id,"observed_version":reference.observed_version}}))
-            }).collect::<Result<Vec<_>>>()?;
+    let mut results = Vec::new();
+    for mutation in &retained.mutations {
+        if matches!(mutation.unit.state, UnitState::Redirect { .. }) {
+            continue;
+        }
+        let mut entry = json!({"proposal_index": results.len()});
+        if matches!(mutation.unit.state, UnitState::Live { .. }) {
+            let reference=receipt.references.iter().find(|r| r.memory_id == mutation.unit.entity_id).ok_or_else(||DomainError::new("publication_receipt_incomplete","Published receipt lacks a proposal destination; preserve retained execution and inspect source."))?;
+            entry["memory_ref"] = json!(reference);
+        }
+        results.push(entry);
+    }
     let result =
         json!({"status":"remembered","results":results,"diagnostics":retained.diagnostics});
     Ok(result)

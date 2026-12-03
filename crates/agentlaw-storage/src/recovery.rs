@@ -70,6 +70,90 @@ impl Store {
         }
         Ok(resolved)
     }
+    fn verify_installed_deletions(&self, manifest: &Manifest) -> Result<BTreeSet<String>> {
+        let mut owners = BTreeMap::new();
+        for target in &manifest.targets {
+            if !target.path.starts_with("current/memory/") {
+                continue;
+            }
+            let path = self.safe_path(&target.path)?;
+            let state = codec::state_prefix(&mut BufReader::new(File::open(&path)?))?;
+            if state["state"] != "deleted" {
+                continue;
+            }
+            let unit = CurrentUnit::decode(&mut BufReader::new(File::open(path)?))?;
+            if Self::relative(&unit) != target.path {
+                return Err(Error::Corrupt("deleted current path identity".into()));
+            }
+            if let UnitState::Deleted { deletion_change_id } = unit.state {
+                if owners.insert(deletion_change_id, unit.entity_id).is_some() {
+                    return Err(Error::Corrupt("duplicate deletion change".into()));
+                }
+            }
+        }
+        if owners.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut metadata: BTreeMap<String, BTreeMap<usize, Vec<u8>>> = BTreeMap::new();
+        let mut descriptors = BTreeMap::new();
+        self.scan_history(|frame| {
+            let (id, part) = frame.key.split_once('.').unwrap_or((&frame.key, ""));
+            if !owners.contains_key(id) {
+                return Ok(());
+            }
+            match frame.kind.as_str() {
+                "change_descriptor" => {
+                    let descriptor = codec::parse_json(&frame.payload)?;
+                    if descriptor["entity_id"] != owners[id]
+                        || descriptor["change_id"] != id
+                        || descriptor.get("delta").is_some()
+                    {
+                        return Err(Error::Corrupt("deletion descriptor mismatch".into()));
+                    }
+                    if descriptors
+                        .insert(id.to_owned(), descriptor.clone())
+                        .is_some_and(|old| old != descriptor)
+                    {
+                        return Err(Error::Corrupt("conflicting deletion descriptor".into()));
+                    }
+                }
+                "change_metadata_chunk" => {
+                    let part = part
+                        .parse()
+                        .map_err(|_| Error::Corrupt("deletion chunk index".into()))?;
+                    let parts = metadata.entry(id.to_owned()).or_default();
+                    if let Some(prior) = parts.get(&part) {
+                        if prior != &frame.payload {
+                            return Err(Error::Corrupt("conflicting deletion metadata".into()));
+                        }
+                    } else {
+                        parts.insert(part, frame.payload);
+                    }
+                }
+                "evidence_chunk" => {}
+                _ => return Err(Error::Corrupt("unexpected deletion history frame".into())),
+            }
+            Ok(())
+        })?;
+        for (id, entity) in &owners {
+            let parts = metadata
+                .remove(id)
+                .ok_or_else(|| Error::Corrupt("missing deletion metadata".into()))?;
+            let count = parts.len();
+            let mut bytes = Vec::new();
+            for (expected, (index, part)) in parts.into_iter().enumerate() {
+                if expected != index {
+                    return Err(Error::Corrupt("deletion metadata gap".into()));
+                }
+                bytes.extend(part);
+            }
+            if descriptors.get(id).map(|d| &d["metadata"]) != Some(&component(&bytes, count)?) {
+                return Err(Error::Corrupt("deletion descriptor checksum".into()));
+            }
+            validate_deletion(entity, id, &codec::parse_json(&bytes)?)?;
+        }
+        Ok(owners.into_keys().collect())
+    }
     pub(super) fn redo(&self, dir: &Path, m: &Manifest, fault: Option<FaultPoint>) -> Result<()> {
         if m.root != self.root.to_string_lossy() {
             return Err(Error::RecoveryRequired("root binding".into()));
@@ -120,6 +204,7 @@ impl Store {
             }
             hit(fault, FaultPoint::Installed(i))?;
         }
+        let deleted = self.verify_installed_deletions(m)?;
         self.record(&dir.join("published"), &m.receipt)?;
         hit(fault, FaultPoint::Published)?;
         let conn = journal::open(&self.local.join("journal.sqlite"))?;
@@ -132,6 +217,12 @@ impl Store {
                 m.receipt.generation.to_be_bytes().as_slice()
             ],
         )?;
+        for id in deleted {
+            conn.execute(
+                "INSERT OR IGNORE INTO canonical_change_ids(change_id) VALUES (?1)",
+                [id],
+            )?;
+        }
         for reference in &m.receipt.references {
             let encoded = reference
                 .observed_version

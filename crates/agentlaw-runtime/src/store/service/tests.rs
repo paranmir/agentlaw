@@ -1319,3 +1319,496 @@ fn pending_notices_are_scoped_sorted_and_exclude_decided_work() {
     service.close();
     assert!(indexer.shutdown(Duration::from_secs(10)));
 }
+
+#[test]
+fn fr_06_5_at20_t_delete_memory_protects_required_references_and_preserves_history() {
+    use agentlaw_contracts::{parse_request, Request};
+
+    let (dir, identity) = fixture();
+    let service =
+        StoreService::open(identity, deps(dir.path()), &RequestControl::default()).unwrap();
+    let control = RequestControl::default();
+    let submit_batch = |service: &StoreService, memories| {
+        let input = json!({"action":"remember_this","remember_this":{"memories":memories}});
+        let Request::RememberThis(request) = parse_request(&input.to_string())? else {
+            panic!("Expected a remember request");
+        };
+        service.command(CommandRequest::Remember(request), &control)
+    };
+    let submit = |proposal| submit_batch(&service, json!([proposal]));
+    let save = |proposal| {
+        let result = submit(proposal).unwrap();
+        assert_eq!(result["status"], "remembered", "{result}");
+        result["results"][0]["memory_ref"].clone()
+    };
+    let rule_body = "Retain release approval records.";
+    let rule = save(
+        json!({"operation":"create","what_to_remember":rule_body,"evidence":"Approved policy","applies_to":["user"],"is_rule":true}),
+    );
+    let memory_body = "The audit record is in the release archive.";
+    let dependent = save(json!({
+        "operation":"create","what_to_remember":memory_body,"evidence":"Observed archive",
+        "applies_to":["user"],"required_memory_ids":[rule["memory_id"]]
+    }));
+    let recall = |reference: &Value| {
+        service.query(
+            QueryRequest::Recall(
+                serde_json::from_value(json!({"memory_ids":[reference["memory_id"]]})).unwrap(),
+            ),
+            &control,
+        )
+    };
+    let delete = |reference: &Value| {
+        submit(
+            json!({"operation":"delete_memory","parent_refs":[reference],"evidence":"User approved deletion"}),
+        )
+    };
+    let blocked = delete(&rule).unwrap_err();
+    assert_eq!(blocked.code, "invalid_input", "{blocked:?}");
+    let still_current = recall(&rule).unwrap();
+    assert_eq!(
+        still_current["memories"][0]["current_heads"][0]["memory_ref"],
+        rule
+    );
+    assert_eq!(
+        still_current["memories"][0]["current_heads"][0]["what_to_remember"],
+        rule_body
+    );
+
+    let detached = save(
+        json!({"operation":"evolve","parent_refs":[dependent],"required_memory_ids":[],"evidence":"User removed the required reference"}),
+    );
+    let read_history = |fields| {
+        service
+            .query(
+                QueryRequest::History(serde_json::from_value(fields).unwrap()),
+                &control,
+            )
+            .unwrap()
+    };
+    for (reference, body) in [(&rule, rule_body), (&detached, memory_body)] {
+        let history = read_history(json!({"memory_id":reference["memory_id"],"context_layers":3}));
+        let original = history["latest_changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|change| {
+                change["markdown_diff"]
+                    .as_str()
+                    .is_some_and(|diff| diff.contains(body))
+            })
+            .unwrap_or_else(|| panic!("{history}"));
+        delete(reference).unwrap();
+        let missing = recall(reference).unwrap();
+        assert_eq!(missing["code"], "exact_selection_incomplete", "{missing}");
+        assert_eq!(
+            missing["missing_ids"]["memory_ids"],
+            json!([reference["memory_id"]]),
+            "{missing}"
+        );
+        assert_eq!(
+            missing["missing_ids"]["procedure_ids"],
+            json!([]),
+            "{missing}"
+        );
+        let retained = read_history(json!({
+            "memory_id":reference["memory_id"],
+            "start_change_id":original["change_id"],"end_change_id":original["change_id"]
+        }));
+        assert_eq!(retained["changes"], json!([original]), "{retained}");
+    }
+
+    let (batch_dir, identity) = fixture();
+    let batch_store = StoreService::open(identity, deps(batch_dir.path()), &control).unwrap();
+    let submit = |memories| submit_batch(&batch_store, memories);
+    let save = |proposal| {
+        let saved = submit(json!([proposal])).unwrap();
+        assert_eq!(saved["status"], "remembered", "{saved}");
+        saved["results"][0]["memory_ref"].clone()
+    };
+    let rule = save(
+        json!({"operation":"create","what_to_remember":rule_body,"evidence":"Approved policy","applies_to":["user"],"is_rule":true}),
+    );
+    let dependent = |body| {
+        save(
+            json!({"operation":"create","what_to_remember":body,"evidence":"Observed dependency","applies_to":["user"],"required_memory_ids":[rule["memory_id"]]}),
+        )
+    };
+    let first = dependent("The published audit requires the release policy.");
+    let second = dependent("The incident worksheet also requires the release policy.");
+    let snapshot = |reference: &Value| {
+        let fields = json!({"memory_ids":[reference["memory_id"]]});
+        let current = batch_store
+            .query(
+                QueryRequest::Recall(serde_json::from_value(fields).unwrap()),
+                &control,
+            )
+            .unwrap();
+        let fields = json!({"memory_id":reference["memory_id"],"context_layers":3});
+        let history = batch_store
+            .query(
+                QueryRequest::History(serde_json::from_value(fields).unwrap()),
+                &control,
+            )
+            .unwrap();
+        (
+            current["memories"].clone(),
+            history["latest_changes"].clone(),
+        )
+    };
+    let before = [&rule, &first, &second].map(&snapshot);
+    let detach = |reference: &Value| json!({"operation":"evolve","parent_refs":[reference],"required_memory_ids":[],"evidence":"User approved removal of the required reference"});
+    let deletion = json!({"operation":"delete_memory","parent_refs":[rule],"evidence":"User approved deleting the release policy"});
+    let blocked = submit(json!([detach(&first), deletion])).unwrap_err();
+    assert_eq!(blocked.code, "invalid_input", "{blocked:?}");
+    assert_eq!([&rule, &first, &second].map(&snapshot), before);
+    let saved = submit(json!([detach(&first), detach(&second), deletion])).unwrap();
+    assert_eq!(saved["status"], "remembered", "{saved}");
+    let missing = batch_store
+        .query(
+            QueryRequest::Recall(
+                serde_json::from_value(json!({"memory_ids":[rule["memory_id"]]})).unwrap(),
+            ),
+            &control,
+        )
+        .unwrap();
+    assert_eq!(missing["code"], "exact_selection_incomplete", "{missing}");
+    assert_eq!(
+        missing["missing_ids"]["memory_ids"],
+        json!([rule["memory_id"]])
+    );
+    for reference in [&first, &second] {
+        let current = snapshot(reference).0;
+        let head = &current[0]["current_heads"][0];
+        assert_eq!(head["memory_ref"]["memory_id"], reference["memory_id"]);
+        let version = head["memory_ref"]["observed_version"].as_str().unwrap();
+        assert_ne!(Some(version), reference["observed_version"].as_str());
+        assert!(
+            head["required_memory_ids"]
+                .as_array()
+                .is_none_or(Vec::is_empty),
+            "{current}"
+        );
+    }
+}
+
+#[test]
+fn fr_06_5_at20_u_active_task_requires_close_before_deletion() {
+    use agentlaw_contracts::{parse_request, Request};
+
+    let (dir, identity) = fixture();
+    let control = RequestControl::default();
+    let service = StoreService::open(identity, deps(dir.path()), &control).unwrap();
+    let project = dir.path().join("release");
+    std::fs::create_dir(&project).unwrap();
+    service
+        .command(
+            CommandRequest::Connect(
+                serde_json::from_value(json!({
+                    "project_path":project,"intent":"create","project_name":"Release"
+                }))
+                .unwrap(),
+            ),
+            &control,
+        )
+        .unwrap();
+
+    let submit = |proposal| {
+        let request = json!({"action":"remember_this","remember_this":{"project_path":project,"memories":[proposal]}});
+        let Request::RememberThis(request) = parse_request(&request.to_string()).unwrap() else {
+            panic!("expected remember_this");
+        };
+        service.command(CommandRequest::Remember(request), &control)
+    };
+    let body = "# Objective\nVerify the release.\n# Current position\nReview complete.\n# Resume point\nPublish notes.\n# References\nApproval record.\n";
+    let saved = submit(json!({"operation":"create","what_to_remember":body,"evidence":"Current release work","applies_to":["project"],"in_working_set":true})).unwrap();
+    assert_eq!(saved["status"], "remembered", "{saved}");
+    let task = &saved["results"][0]["memory_ref"];
+    let recall = |request| {
+        service
+            .query(
+                QueryRequest::Recall(serde_json::from_value(request).unwrap()),
+                &control,
+            )
+            .unwrap()
+    };
+    let current = || recall(json!({"project_path":project,"memory_ids":[task["memory_id"]]}));
+    let active_count = || {
+        recall(
+            json!({"project_path":project,"recall_for":"Release work","include_active_tasks":true}),
+        )["active_task_count"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    let history = || {
+        service
+            .query(
+                QueryRequest::History(
+                    serde_json::from_value(
+                        json!({"memory_id":task["memory_id"],"context_layers":3}),
+                    )
+                    .unwrap(),
+                ),
+                &control,
+            )
+            .unwrap()
+    };
+
+    let before = history();
+    let rejected = submit(json!({"operation":"delete_memory","parent_refs":[task],"evidence":"User asked to delete the active task"})).unwrap_err();
+    assert_eq!(rejected.code, "invalid_input", "{rejected:?}");
+    assert_eq!(active_count(), 1);
+    let head = current()["memories"][0]["current_heads"][0].clone();
+    assert_eq!(head["memory_ref"], *task);
+    assert_eq!(head["what_to_remember"], body);
+    assert_eq!(history()["latest_changes"], before["latest_changes"]);
+
+    let closed = submit(json!({"operation":"evolve","parent_refs":[task],"in_working_set":false,"evidence":"User closed the completed task"})).unwrap();
+    assert_eq!(closed["status"], "remembered", "{closed}");
+    let closed_ref = &closed["results"][0]["memory_ref"];
+    assert_ne!(closed_ref["observed_version"], task["observed_version"]);
+    assert_eq!(active_count(), 0);
+    let head = current()["memories"][0]["current_heads"][0].clone();
+    assert_eq!(head["memory_ref"], *closed_ref);
+    assert_eq!(head["what_to_remember"], body);
+    assert_eq!(head["in_working_set"], false);
+    let before_delete = history();
+
+    let approval = "User separately approved deletion of the closed task";
+    submit(json!({"operation":"delete_memory","parent_refs":[closed_ref],"evidence":approval}))
+        .unwrap();
+    let missing = current();
+    assert_eq!(missing["code"], "exact_selection_incomplete", "{missing}");
+    assert_eq!(
+        missing["missing_ids"]["memory_ids"],
+        json!([task["memory_id"]])
+    );
+    assert_eq!(active_count(), 0);
+    let retained = history();
+    let changes = retained["latest_changes"].as_array().unwrap();
+    let previous = before_delete["latest_changes"].as_array().unwrap();
+    assert_eq!(changes.len(), previous.len() + 1, "{retained}");
+    assert!(
+        previous.iter().all(|change| changes.contains(change)),
+        "{retained}"
+    );
+    assert!(
+        changes.iter().any(|change| change["evidence"] == approval),
+        "{retained}"
+    );
+}
+
+#[test]
+fn fr_06_5_cleanup_unavailable_preserves_completed_result() {
+    use agentlaw_contracts::{parse_request, Request};
+    use std::fs;
+
+    let (dir, identity) = fixture();
+    let source = Store::open_with_coordination(
+        &identity.root,
+        identity.local.join("canonical"),
+        dir.path().join("coordination"),
+    )
+    .unwrap();
+    let control = RequestControl::default();
+    let service = StoreService::open(identity, deps(dir.path()), &control).unwrap();
+    let project = dir.path().join("unrelated-project");
+    fs::create_dir(&project).unwrap();
+    let connected = service
+        .command(
+            CommandRequest::Connect(
+                serde_json::from_value(json!({
+                    "project_path":project,"intent":"create","project_name":"Unrelated audit"
+                }))
+                .unwrap(),
+            ),
+            &control,
+        )
+        .unwrap();
+    let project_id = connected["project_connection"]["project_id"]
+        .as_str()
+        .unwrap();
+    let catalog = service.identity.root.join(format!(
+        "catalog/projects/{}/{project_id}.md",
+        &project_id[..2]
+    ));
+    let catalog_bytes = fs::read(&catalog).unwrap();
+    // A truncated canonical record models a damaged disk write in an unrelated project.
+    let damaged = catalog_bytes[..catalog_bytes.len() / 2].to_vec();
+
+    let remember = |fields: Value| {
+        let input = json!({"action":"remember_this","remember_this":fields});
+        let Request::RememberThis(request) = parse_request(&input.to_string()).unwrap() else {
+            panic!("expected remember_this");
+        };
+        request
+    };
+    let call = |fields| {
+        service
+            .command(CommandRequest::Remember(remember(fields)), &control)
+            .unwrap()
+    };
+    let create = |body| {
+        json!({"memories":[{
+            "operation":"create","what_to_remember":body,"evidence":"Verified release evidence",
+            "applies_to":["user"]
+        }]})
+    };
+    let evidence_body = "The release checklist records approval.\n".repeat(240);
+    let saved = call(create(evidence_body.as_str()));
+    let evidence = &saved["results"][0]["memory_ref"];
+    call(json!({"memories":[{
+        "operation":"create","what_to_remember":"The audit depends on the release checklist.",
+        "evidence":"Observed required reference","applies_to":["user"],
+        "required_memory_ids":[evidence["memory_id"]]
+    }]}));
+    let draft_body = "The draft checklist adds an approval step.";
+    let pending = call(json!({"memories":[{
+        "operation":"evolve","parent_refs":[evidence],"what_to_remember":draft_body,"evidence":"Draft revision"
+    }]}));
+    assert_eq!(pending["status"], "resolution_required", "{pending}");
+    let pending_ref = &pending["pending_batch_ref"];
+    let inspect = || call(json!({"pending_action":"inspect","pending_batch_ref":pending_ref}));
+    assert_eq!(inspect()["status"], "pending");
+
+    // Prepare on a healthy source. Discard changes the retained review in the
+    // control store; only the subsequent cleanup calculation reads the catalog.
+    let discard = service
+        .with_read_ctx(&service.identity, &control, |ctx| {
+            service.reads.run_prepare(
+                ctx,
+                remember(json!({
+                    "pending_action":"discard","pending_batch_ref":pending_ref,
+                    "user_confirmed":true,"discard_reason":"The user abandoned the revision."
+                })),
+            )
+        })
+        .unwrap();
+    fs::write(&catalog, &damaged).unwrap();
+    let discarded = service.apply_identity(discard, &control, &service.identity);
+    fs::write(&catalog, &catalog_bytes).unwrap();
+    let retained = inspect();
+    assert_eq!(retained["status"], "discarded", "{retained}");
+    assert_eq!(retained["pending_batch_ref"], *pending_ref);
+    let unchanged = source
+        .read_current(evidence["memory_id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(json!(unchanged.references().unwrap()[0]), *evidence);
+    assert_eq!(source.history(&unchanged.entity_id).unwrap().len(), 1);
+
+    let mut narrow = service.identity_for_test();
+    narrow.response_limit = 4096;
+    assert!(evidence_body.len() > narrow.response_limit);
+    let authoring = service
+        .with_read_ctx(&narrow, &control, |ctx| {
+            service.reads.run_prepare(
+                ctx,
+                remember(json!({"procedure":{
+                    "operation":"create","evidence_memory_ids":[evidence["memory_id"]]
+                }})),
+            )
+        })
+        .unwrap();
+    // The evidence is already captured. Only cleanup reads the unrelated
+    // catalog after the authoring reference has been stored.
+    fs::write(&catalog, &damaged).unwrap();
+    let prepared = service.apply_identity(authoring, &control, &narrow);
+    fs::write(&catalog, &catalog_bytes).unwrap();
+    let envelope = crate::installation::delivery::adapt_for_operation(
+        prepared.unwrap(),
+        &service.state,
+        narrow.response_limit,
+        crate::installation::delivery::Operation::StateChanging,
+    )
+    .unwrap();
+    assert_eq!(envelope["code"], "complete_content_in_file", "{envelope}");
+    assert_eq!(
+        envelope["operation_status"], "authoring_required",
+        "{envelope}"
+    );
+    assert_eq!(envelope["content_read"], false, "{envelope}");
+    let file = fs::File::open(envelope["artifact"]["path"].as_str().unwrap()).unwrap();
+    let prepared: Value = serde_json::from_reader(file).unwrap();
+    let unavailable = json!({"status":"unavailable"});
+    assert_eq!(envelope["rule_cleanup"], unavailable, "{envelope}");
+    assert_eq!(prepared["rule_cleanup"], unavailable);
+    assert_eq!(prepared["status"], "authoring_required");
+    let head = &prepared["evidence_memories"][0]["current_heads"][0];
+    assert_eq!(head["memory_ref"], *evidence);
+    assert_eq!(head["what_to_remember"], evidence_body);
+
+    let remember_with_damage = |fields| {
+        let path = catalog.clone();
+        let bytes = damaged.clone();
+        let damaged_after_publish = Arc::new(AtomicBool::new(false));
+        let reached = damaged_after_publish.clone();
+        let after_publish = RequestControl::new(Arc::new(AtomicBool::new(false)), move |phase| {
+            if phase == "published" {
+                fs::write(&path, &bytes).unwrap();
+                reached.store(true, Ordering::Release);
+            }
+        });
+        let result = service.command(CommandRequest::Remember(remember(fields)), &after_publish);
+        assert!(damaged_after_publish.load(Ordering::Acquire), "{result:?}");
+        assert_eq!(fs::read(&catalog).unwrap(), damaged);
+        fs::write(&catalog, &catalog_bytes).unwrap();
+        result
+    };
+
+    let memory_body = "The audit receipt is in the approved release archive.";
+    let memory = remember_with_damage(create(memory_body));
+    let instructions = "Verify each approval against the published checklist.";
+    let procedure = remember_with_damage(
+        json!({"authoring_ref":prepared["authoring_ref"],"procedure":{
+            "operation":"create","evidence_memory_ids":[evidence["memory_id"]],"applies_to":["user"],
+            "name":"Verify publication approvals","use_when":"Before recording a release audit",
+            "instructions":instructions,"evidence":"Verified release checklist"
+        }}),
+    );
+
+    let published_ref = |body: &str| {
+        let mut found = Vec::new();
+        source
+            .visit_current(|unit| {
+                if unit.heads().iter().any(|head| head.body == body) {
+                    found.extend(unit.references()?);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let [reference] = found.as_slice() else {
+            panic!("expected one published head for {body}: {found:?}");
+        };
+        let history = source.history(&reference.memory_id).unwrap();
+        assert_eq!(history.len(), 1, "one immutable change for {body}");
+        assert_eq!(history[0].body, body);
+        assert_eq!(
+            history[0].metadata["observed_version"],
+            reference.observed_version
+        );
+        reference.clone()
+    };
+    let memory_ref = published_ref(memory_body);
+    let procedure_ref = published_ref(instructions);
+
+    // Check durable effects for all three calls before asserting response success.
+    let outcomes = [&discarded, &memory, &procedure];
+    assert!(outcomes.iter().all(|result| result.is_ok()), "{outcomes:?}");
+    let discarded = discarded.unwrap();
+    let memory = memory.unwrap();
+    let procedure = procedure.unwrap();
+    assert_eq!(discarded["status"], "discarded", "{discarded}");
+    assert_eq!(discarded["pending_batch_ref"], *pending_ref);
+    assert_eq!(memory["status"], "remembered", "{memory}");
+    assert_eq!(memory["results"][0]["memory_ref"], json!(memory_ref));
+    assert_eq!(procedure["status"], "remembered", "{procedure}");
+    assert_eq!(
+        procedure["procedure_ref"],
+        json!({
+            "procedure_id":procedure_ref.memory_id,"observed_version":procedure_ref.observed_version
+        })
+    );
+    for response in [&discarded, &memory, &procedure] {
+        assert_eq!(response["rule_cleanup"], unavailable, "{response}");
+    }
+}

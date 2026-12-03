@@ -60,6 +60,18 @@ pub(super) fn validate_memory_metadata(m: &serde_json::Value) -> Result<()> {
     if !m["is_rule"].is_boolean() || m.get("in_working_set").is_some_and(|v| !v.is_boolean()) {
         return Err(Error::Corrupt("rule/task flags must be booleans".into()));
     }
+    if let Some(condition) = m.get("rule_condition") {
+        if m["is_rule"] != true
+            || !condition.as_str().is_some_and(|value| {
+                !value.contains(['\r', '\n'])
+                    && value
+                        .chars()
+                        .any(|c| c == '\u{0085}' || (!c.is_whitespace() && c != '\u{feff}'))
+            })
+        {
+            return Err(Error::Corrupt("invalid standing rule condition".into()));
+        }
+    }
     let relations = m["relations"]
         .as_array()
         .ok_or_else(|| Error::Corrupt("relation set".into()))?;

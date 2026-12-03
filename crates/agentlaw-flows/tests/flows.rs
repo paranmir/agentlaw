@@ -35,6 +35,7 @@ fn memory(id: &str) -> Memory {
         },
         in_working_set: None,
         is_rule: false,
+        rule_condition: None,
         related_memory_ids: vec![],
         required_memory_ids: vec![],
         work_targets: vec![],

@@ -95,6 +95,16 @@ impl DomainError {
     pub fn diagnostic<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
         serde_json::from_value(self.details.clone()?).ok()
     }
+    pub fn with_rule_cleanup(mut self, cleanup: Option<Value>) -> Self {
+        if let Some(cleanup) = cleanup {
+            let mut details = serde_json::json!({"rule_cleanup":cleanup});
+            if let Some(errors) = self.details.take() {
+                details["errors"] = errors;
+            }
+            self.details = Some(details);
+        }
+        self
+    }
     pub fn with_next_action(mut self, action: impl Into<String>) -> Self {
         self.next_action = Some(action.into());
         self
@@ -161,6 +171,7 @@ pub enum Operation {
     Create,
     Evolve,
     Consolidate,
+    DeleteMemory,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -179,6 +190,8 @@ pub struct MemoryProposal {
     pub in_working_set: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_rule: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_condition: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub related_memory_ids: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -322,6 +335,8 @@ pub struct SyncRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SyncSolution {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deletions: Vec<SyncDeletion>,
     pub units: Vec<SyncUnit>,
     pub redirects: Vec<SyncRedirect>,
     pub projects: Vec<SyncProject>,
@@ -337,6 +352,8 @@ pub struct SyncUnit {
     pub body: String,
     pub evidence: String,
     pub is_rule: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_condition: Option<String>,
     pub in_working_set: Option<bool>,
     pub related_memory_ids: Option<Vec<String>>,
     pub required_memory_ids: Option<Vec<String>>,
@@ -344,6 +361,13 @@ pub struct SyncUnit {
     pub name: Option<String>,
     pub use_when: Option<String>,
     pub evidence_memory_ids: Option<Vec<String>>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SyncDeletion {
+    pub target: String,
+    pub derived_from: Vec<String>,
+    pub evidence: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -402,6 +426,8 @@ pub struct Memory {
     pub applicability: Applicability,
     pub in_working_set: Option<bool>,
     pub is_rule: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_condition: Option<String>,
     pub related_memory_ids: Vec<String>,
     pub required_memory_ids: Vec<String>,
     pub work_targets: Vec<StoredTarget>,
@@ -530,6 +556,8 @@ pub struct RecallHead {
     pub in_working_set: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_rule: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_condition: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related_memory_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -546,6 +574,7 @@ impl From<Memory> for RecallHead {
             origin: m.origin,
             in_working_set: m.in_working_set,
             is_rule: m.is_rule.then_some(true),
+            rule_condition: m.rule_condition,
             related_memory_ids: m.related_memory_ids,
             required_memory_ids: m.required_memory_ids,
             work_targets: m.work_targets,
