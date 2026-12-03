@@ -44,6 +44,10 @@ impl Store {
                     }
                     Err(e) => return Err(e),
                 };
+                if matches!(current.state, UnitState::Deleted { .. }) {
+                    missing.push(requested_id);
+                    break;
+                }
                 if let UnitState::Redirect { redirect_to, .. } = &current.state {
                     redirect_path.push(next);
                     next = redirect_to.clone();
@@ -109,6 +113,7 @@ impl Store {
             }
             let current = self.read_kind(&next, "memory")?;
             match &current.state {
+                UnitState::Deleted { .. } => return Err(Error::NotFound(id.into())),
                 UnitState::Redirect { redirect_to, .. } => {
                     path.push(next);
                     next = redirect_to.clone();
@@ -188,6 +193,62 @@ impl Store {
             }
         }
         Ok(())
+    }
+    /// Resolve required incoming references through aliases in the same protected source view.
+    pub(super) fn required_deletion_targets_locked(
+        &self,
+        deleted: &BTreeSet<String>,
+        mutations: &[Mutation],
+    ) -> Result<BTreeSet<String>> {
+        let mut aliases = BTreeMap::new();
+        let mut required = BTreeSet::new();
+        let mut inspect = |unit: &CurrentUnit| -> Result<()> {
+            if let UnitState::Redirect { redirect_to, .. } = &unit.state {
+                aliases.insert(unit.entity_id.clone(), redirect_to.clone());
+            }
+            for head in unit.heads() {
+                for relation in head.metadata["relations"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| r["kind"] == "required")
+                {
+                    let target = relation["target_memory_id"]
+                        .as_str()
+                        .ok_or_else(|| Error::Corrupt("required target".into()))?;
+                    required.insert((unit.entity_id.clone(), target.to_owned()));
+                }
+            }
+            Ok(())
+        };
+        let replaced: BTreeSet<_> = mutations
+            .iter()
+            .map(|mutation| mutation.unit.entity_id.as_str())
+            .collect();
+        self.visit_current_locked(&mut |unit| {
+            if !replaced.contains(unit.entity_id.as_str()) {
+                inspect(&unit)?;
+            }
+            Ok(())
+        })?;
+        for mutation in mutations {
+            inspect(&mutation.unit)?;
+        }
+        let mut found = BTreeSet::new();
+        for (source, target) in &required {
+            let mut id = target;
+            let mut seen = BTreeSet::new();
+            while let Some(next) = aliases.get(id) {
+                if !seen.insert(id) {
+                    return Err(Error::Corrupt("redirect cycle".into()));
+                }
+                id = next;
+            }
+            if id != source && deleted.contains(id) {
+                found.insert(id.clone());
+            }
+        }
+        Ok(found)
     }
     /// Convenience for bounded test/small-workspace consumers. Large callers must stream.
     pub fn snapshot(&self) -> Result<(u64, Vec<CurrentUnit>)> {

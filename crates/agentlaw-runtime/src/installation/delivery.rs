@@ -85,6 +85,9 @@ fn adapt_result(mut value: Value, state: &Path, limit: usize) -> Result<Value> {
     if let Some(status) = value.get("status") {
         envelope["operation_status"] = status.clone();
     }
+    if let Some(cleanup) = value.get("rule_cleanup") {
+        envelope["rule_cleanup"] = cleanup.clone();
+    }
     if let Some(instruction) = value.get("turn_instruction") {
         envelope["turn_instruction"] = instruction.clone();
     }

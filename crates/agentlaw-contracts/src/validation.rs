@@ -207,6 +207,50 @@ fn input_field_error(value: &Value, schema: &Value) -> Option<DomainError> {
     }
     visit(schema, value, schema, "")
 }
+fn pattern_matches(pattern: &str, text: &str) -> Option<bool> {
+    if pattern == ENTITY_ID_PATTERN {
+        return Some(is_entity_identity(text));
+    }
+    let class = pattern.strip_prefix('[')?.strip_suffix(']')?;
+    let negated = class.starts_with('^');
+    let mut chars = class.strip_prefix('^').unwrap_or(class).chars().peekable();
+    let mut ranges = Vec::new();
+    fn character(chars: &mut impl Iterator<Item = char>) -> Option<char> {
+        match chars.next()? {
+            '\\' => match chars.next()? {
+                'r' => Some('\r'),
+                'n' => Some('\n'),
+                'u' => {
+                    let mut code = 0;
+                    for _ in 0..4 {
+                        code = code * 16 + chars.next()?.to_digit(16)?;
+                    }
+                    char::from_u32(code)
+                }
+                _ => None,
+            },
+            ch if !matches!(ch, '[' | ']' | '-') => Some(ch),
+            _ => None,
+        }
+    }
+    while chars.peek().is_some() {
+        let start = character(&mut chars)?;
+        let end = if chars.next_if_eq(&'-').is_some() {
+            character(&mut chars)?
+        } else {
+            start
+        };
+        if end < start {
+            return None;
+        }
+        ranges.push(start..=end);
+    }
+    Some(
+        text.chars()
+            .any(|ch| ranges.iter().any(|r| r.contains(&ch)) != negated),
+    )
+}
+
 fn ensure_supported(s: &Value) -> Result<()> {
     let supported = [
         "$schema",
@@ -248,7 +292,7 @@ fn ensure_supported(s: &Value) -> Result<()> {
             ));
         }
         match k.as_str() {
-            "pattern" if v.as_str() != Some(ENTITY_ID_PATTERN) => {
+            "pattern" if v.as_str().and_then(|p| pattern_matches(p, "")).is_none() => {
                 return Err(DomainError::new(
                     "schema_unsupported",
                     "Unsupported string pattern in input schema.",
@@ -386,7 +430,10 @@ fn accepts(s: &Value, v: &Value, root: &Value) -> bool {
         }
     }
     if let Some(t) = v.as_str() {
-        if s.get("pattern").is_some() && !is_entity_identity(t) {
+        if s.get("pattern")
+            .and_then(Value::as_str)
+            .is_some_and(|p| pattern_matches(p, t) != Some(true))
+        {
             return false;
         }
         if s.get("minLength")

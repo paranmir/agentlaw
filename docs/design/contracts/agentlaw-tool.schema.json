@@ -72,6 +72,10 @@
                   "evidence": {
                     "type": "string"
                   },
+                  "rule_condition": {
+                    "type": "string",
+                    "description": "Use always or a one-line description of when the rule applies. The value must contain a non-whitespace character and must not contain CR or LF."
+                  },
                   "is_rule": {
                     "type": "boolean"
                   },
@@ -145,6 +149,32 @@
                   "metadata_from",
                   "derived_from",
                   "body",
+                  "evidence"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "deletions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "target": {
+                    "type": "string"
+                  },
+                  "derived_from": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "evidence": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "target",
+                  "derived_from",
                   "evidence"
                 ],
                 "additionalProperties": false
@@ -261,7 +291,7 @@
         },
         "recall_for": {
           "type": "string",
-          "description": "For recall, describe the current task/question and new observations; omit for ID-only lookup. For connect_project_memory, supply together with restore_context=true to recall after connecting."
+          "description": "Every recall_for returns always rules as full Markdown and the complete scoped one-line conditions. For recall, describe the current task/question and new observations; ID-only lookup skips automatic rules and search. Use it for follow-up reads only while the required rule context is readable in full. After compaction, resumption or handoff, use recall_for first; a summary or version alone is insufficient. For connect_project_memory, supply together with restore_context=true to recall after connecting."
         },
         "search_terms": {
           "type": "array",
@@ -352,11 +382,12 @@
             "properties": {
               "operation": {
                 "type": "string",
-                "description": "create: requires applies_to and no parent/consolidation refs. evolve: requires parent_refs for every current head of one memory, no consolidation_refs. consolidate: requires consolidation_refs for every current head of at least two memories, no parent_refs.",
+                "description": "create: requires applies_to and no parent/consolidation refs. evolve: requires parent_refs for every current head of one memory, no consolidation_refs. consolidate: requires consolidation_refs for every current head of at least two memories, no parent_refs. delete_memory: supply all current parent_refs of one memory and evidence of user approval; history is retained.",
                 "enum": [
                   "create",
                   "evolve",
-                  "consolidate"
+                  "consolidate",
+                  "delete_memory"
                 ]
               },
               "what_to_remember": {
@@ -424,6 +455,10 @@
               "in_working_set": {
                 "type": "boolean",
                 "description": "Omit for non-Task memory. For a Task, true means future work must resume it; false means it has completed, been cancelled, or been superseded. Use Objective / Current position / Resume point / References headings exactly once in that order."
+              },
+              "rule_condition": {
+                "type": "string",
+                "description": "Use always or a one-line description of when the rule applies. The value must contain a non-whitespace character and must not contain CR or LF."
               },
               "is_rule": {
                 "type": "boolean",
@@ -731,7 +766,7 @@
         },
         "recall_for": {
           "type": "string",
-          "description": "For recall, describe the current task/question and new observations; omit for ID-only lookup. For connect_project_memory, supply together with restore_context=true to recall after connecting."
+          "description": "Every recall_for returns always rules as full Markdown and the complete scoped one-line conditions. For recall, describe the current task/question and new observations; ID-only lookup skips automatic rules and search. Use it for follow-up reads only while the required rule context is readable in full. After compaction, resumption or handoff, use recall_for first; a summary or version alone is insufficient. For connect_project_memory, supply together with restore_context=true to recall after connecting."
         }
       },
       "additionalProperties": false,

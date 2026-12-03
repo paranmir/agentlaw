@@ -17,6 +17,7 @@ pub use policy::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     path::{Path, PathBuf},
 };
@@ -59,6 +60,8 @@ struct Submission {
     resolution_id: String,
     target: View,
     prepared: agentlaw_storage::sync::Resolution,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    deletion_parents: BTreeMap<String, Vec<String>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Operation {

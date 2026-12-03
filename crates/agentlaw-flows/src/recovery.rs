@@ -114,8 +114,14 @@ fn recover_pending_parts(
         sql(rows.collect::<std::result::Result<Vec<_>, _>>())?
     };
     for payload in payloads {
-        let retained: Retained = decode(&payload)?;
-        if retained.operation_id.is_some() {
+        let mut retained: Retained = decode(&payload)?;
+        if let Some(operation) = &retained.operation_id {
+            if crate::apply::interrupted_deletion(store, operation, &retained)? {
+                let old = retained.batch.reference.observed_version.clone();
+                crate::apply::retain_interrupted_deletion(&mut retained);
+                crate::apply::save_pending_parts(connection, &retained, Some(&old))?;
+                continue;
+            }
             crate::apply::publish_retained_parts(store, connection, request, retained)?;
         }
     }

@@ -68,7 +68,14 @@ impl AcquiredCurrent {
         .as_str()
         .ok_or_else(|| Error::Corrupt("entity identity".into()))?
         .to_owned();
-        let state = if self.state["state"] == "redirect" {
+        let state = if self.state["state"] == "deleted" {
+            UnitState::Deleted {
+                deletion_change_id: self.state["deletion_change_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .into(),
+            }
+        } else if self.state["state"] == "redirect" {
             UnitState::Redirect {
                 redirect_to: self.state["redirect_to"].as_str().unwrap().into(),
                 consolidation_change_id: self.state["consolidation_change_id"]
@@ -173,6 +180,10 @@ impl Store {
                     }
                     Err(e) => return Err(e),
                 };
+                if current.state["state"] == "deleted" {
+                    missing.insert(requested_id);
+                    break;
+                }
                 if current.state["state"] == "redirect" {
                     redirect_path.push(next);
                     next = current.state["redirect_to"]
@@ -309,7 +320,23 @@ impl Store {
         if state[idkey] != id || state["entity_type"] != entity_type {
             return Err(Error::Corrupt("current identity/type".into()));
         }
+        if state["state"] != "deleted" && state.get("deletion_change_id").is_some() {
+            return Err(Error::Corrupt("mixed deletion state".into()));
+        }
         let unit_state = match state["state"].as_str() {
+            Some("deleted") => {
+                if count != 1
+                    || !bodies.is_empty()
+                    || ["current_heads", "redirect_to", "consolidation_change_id"]
+                        .iter()
+                        .any(|field| state.get(*field).is_some())
+                {
+                    return Err(Error::Corrupt("mixed deletion state".into()));
+                }
+                UnitState::Deleted {
+                    deletion_change_id: state["deletion_change_id"].as_str().unwrap_or("").into(),
+                }
+            }
             Some("live") => {
                 if state.get("redirect_to").is_some()
                     || state.get("consolidation_change_id").is_some()

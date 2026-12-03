@@ -159,6 +159,11 @@ impl Store {
         let mut catalog_choices = BTreeMap::new();
         for c in &conflicts {
             if let Some(side) = choices.get(&c.conflict_id) {
+                if c.kind == "deletion" {
+                    return Err(Error::PublicationInvariant(
+                        "deletion conflicts require an explicit reconciliation with both parents",
+                    ));
+                }
                 if c.kind == "redirect" {
                     let state = if *side == ImportSide::Local {
                         &c.local_state
@@ -219,7 +224,7 @@ impl Store {
                     )?
                     .state
                 };
-                if state["state"] == "live" {
+                if state["state"] == "live" || state["state"] == "deleted" {
                     break;
                 }
                 next = state["redirect_to"]

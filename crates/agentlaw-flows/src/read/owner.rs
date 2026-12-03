@@ -905,6 +905,7 @@ fn recall_scoped(
 
     let (
         mut snapshot,
+        cleanup,
         findings,
         procedures,
         proc_search,
@@ -976,8 +977,9 @@ fn recall_scoped(
         } else {
             Vec::new()
         };
+        let scoped_rules = matching_ids(true, false)?;
         let rules = if request.recall_for.is_some() {
-            matching_ids(true, false)?
+            scoped_rules.clone()
         } else {
             Vec::new()
         };
@@ -1104,6 +1106,26 @@ fn recall_scoped(
             }
             Err(error) => return Err(recall_source_error(error).into()),
         };
+        let mut rule_bytes = AlwaysBodyBytes::default();
+        let mut missing_rule = false;
+        for id in &scoped_rules {
+            if resolved.contains(id) {
+                continue;
+            }
+            if missing.contains(id) {
+                missing_rule = true;
+                continue;
+            }
+            match guard.read_current_compact(id, false, agentlaw_storage::codec::MAX_FRAME_BYTES) {
+                Ok(unit) => rule_bytes.observe_unit(&unit, &contexts)?,
+                Err(agentlaw_storage::Error::Capacity) => {
+                    let current = guard.acquire_current(id).map_err(recall_source_error)?;
+                    rule_bytes.observe_acquired(&current, &contexts)?;
+                }
+                Err(agentlaw_storage::Error::NotFound(_)) => missing_rule = true,
+                Err(error) => return Err(recall_source_error(error).into()),
+            }
+        }
         // A sole Task outside the required closure is acquired at the same
         // source position without acquiring its required references.
         let handoff = match active_tasks.as_slice() {
@@ -1382,6 +1404,18 @@ fn recall_scoped(
                 },
             );
         }
+        for unit in units.values().filter(|unit| {
+            unit.entity_type == "memory" && scoped_rules.binary_search(&unit.entity_id).is_ok()
+        }) {
+            for head in unit.heads() {
+                rule_bytes.observe(&head.metadata, streaming.body_bytes(&head.body), &contexts)?;
+            }
+        }
+        let cleanup = if missing_rule {
+            None
+        } else {
+            rule_bytes.cleanup()
+        };
         let snapshot = Snapshot {
             streaming,
             generation: position.sequence,
@@ -1401,6 +1435,7 @@ fn recall_scoped(
         };
         break (
             snapshot,
+            cleanup,
             findings,
             (procedure_ids, procedure_order, automatic),
             procedure_findings,
@@ -1606,29 +1641,31 @@ fn recall_scoped(
             .unwrap_or(ctx.identity.memory_candidate_limit.get()) as usize,
     );
 
-    let mut rules: Vec<(Applicability, Vec<Value>)> = Vec::new();
+    let mut always = Vec::new();
+    let mut conditional = Vec::new();
     if request.recall_for.is_some() {
         assembled.memories.retain(|memory| {
-            let [head] = memory.current_heads.as_slice() else {
-                return true;
-            };
-            if protected.contains(&memory.memory_id)
-                || head.is_rule != Some(true)
-                || !scope_matches(&head.applicability, &context)
-            {
-                return true;
+            let mut full = memory.current_heads.len() != 1 || protected.contains(&memory.memory_id);
+            for head in &memory.current_heads {
+                if head.is_rule != Some(true) || !scope_matches(&head.applicability, &context) {
+                    full = true;
+                    continue;
+                }
+                let (groups, item): (&mut Vec<(Applicability, Vec<Value>)>, _) =
+                    match head.rule_condition.as_deref() {
+                        Some(condition) if condition != "always" => (&mut conditional, json!([
+                            memory.memory_id, head.memory_ref.observed_version, condition
+                        ])),
+                        _ if full => continue,
+                        _ => (&mut always, json!({"memory_id":memory.memory_id,"what_to_remember":head.what_to_remember})),
+                    };
+                if let Some((_, items)) = groups.iter_mut().find(|(scope, _)| scope == &head.applicability) {
+                    items.push(item);
+                } else {
+                    groups.push((head.applicability.clone(), vec![item]));
+                }
             }
-            let item =
-                json!({"memory_id":memory.memory_id,"what_to_remember":head.what_to_remember});
-            if let Some((_, items)) = rules
-                .iter_mut()
-                .find(|(scope, _)| scope == &head.applicability)
-            {
-                items.push(item);
-            } else {
-                rules.push((head.applicability.clone(), vec![item]));
-            }
-            false
+            full
         });
     }
     crate::recall::finalize_recall_guidance(&mut assembled);
@@ -1650,8 +1687,14 @@ fn recall_scoped(
         )
         .collect();
     let mut result = to_value(assembled)?;
-    if !rules.is_empty() {
-        result["rules"] = json!(rules
+    if let Some(cleanup) = cleanup {
+        result["rule_cleanup"] = cleanup;
+    }
+    for (field, rules) in [("rules", always), ("conditional_rules", conditional)] {
+        if rules.is_empty() {
+            continue;
+        }
+        result[field] = json!(rules
             .into_iter()
             .map(|(applicability, items)| { json!({"applicability":applicability,"items":items}) })
             .collect::<Vec<_>>());

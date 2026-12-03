@@ -100,7 +100,7 @@ action semantics, or replace the existing operation-specific reference schema.
 ### `recall_for`
 
 ```text
-Describe the current task or question. For follow-up recall, include the new observation and what now needs checking. Reuse available results when the question and conditions are unchanged. Omit for ID-only lookup.
+Describe the current task or question. For follow-up recall, include the new observation and what now needs checking. Reuse available results when the question and conditions are unchanged. ID-only lookup skips automatic rules and search. Use it for follow-up reads only while the required rule context is readable in full. After compaction, resumption or handoff, use recall_for first; a summary or version alone is insufficient. Every recall_for returns always rules as full Markdown and the complete scoped one-line conditions. Fetch applicable or uncertain rules together.
 ```
 
 ### `restore_context`
@@ -439,3 +439,13 @@ an optional repository Star.
 
 These texts are accepted implementation inputs. Prototype use can identify
 revisions; a future evaluation does not need to precede this wording decision.
+
+### Rule cleanup
+
+When rule_cleanup reports required, read the skill file and section identified by guide in the installed skill catalog. Review the scoped rules together. Propose only changes that belong together, ask about unresolved priorities, and apply only approved groups. Preserve exceptions and obtain separate approval for deletion. Do not propose sentence compression.
+
+Use delete_memory for approved logical deletion of an ordinary memory or rule. Supply every current parent reference and the approval evidence. Closing a Task with in_working_set=false preserves it as current memory.
+
+If synchronization finds an independent edit or required reference to a deleted memory, review the frozen inputs and affected dependents with the user. Record their confirmation in the solution evidence. Use deletions to keep the deletion or units to restore the memory, preserving both sides’ ancestry. Resolve affected required references in the same solution.
+
+If rule_cleanup.status is unavailable, follow the returned operation status and references. The cleanup total could not be calculated. Do not repeat the completed operation to obtain that total.

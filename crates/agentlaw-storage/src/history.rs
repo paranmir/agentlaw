@@ -82,10 +82,26 @@ impl Store {
         for (id, desc) in &descriptors {
             let metadata =
                 codec::parse_json(&assemble(id, "change_metadata_chunk", &desc["metadata"])?)?;
-            let delta = codec::parse_json(&assemble(id, "delta_chunk", &desc["delta"])?)?;
-            deltas.insert(id.clone(), delta);
             let evidence = String::from_utf8(assemble(id, "evidence_chunk", &desc["evidence"])?)
                 .map_err(|_| Error::Corrupt("evidence UTF8".into()))?;
+            if metadata["operation_kind"] == "delete_memory" {
+                validate_deletion(entity_id, id, &metadata)?;
+                if desc.get("delta").is_some()
+                    || checkpoints.contains_key(id)
+                    || selected.contains_key(&(id.clone(), "delta_chunk".into()))
+                {
+                    return Err(Error::Corrupt("unexpected deletion body".into()));
+                }
+                result.push(HistoricalState {
+                    metadata,
+                    evidence,
+                    body: String::new(),
+                    delta: Value::Null,
+                });
+                continue;
+            }
+            let delta = codec::parse_json(&assemble(id, "delta_chunk", &desc["delta"])?)?;
+            deltas.insert(id.clone(), delta);
             let cp = checkpoints
                 .get(id)
                 .ok_or_else(|| Error::Corrupt("missing checkpoint".into()))?;
@@ -138,6 +154,9 @@ impl Store {
                 if !descriptors.contains_key(p) {
                     self.checkpoint_body(p)?;
                 }
+            }
+            if record.metadata["operation_kind"] == "delete_memory" {
+                continue;
             }
             let base_id = if parents.len() > 1 {
                 let base = record.metadata["delta_base_id"]

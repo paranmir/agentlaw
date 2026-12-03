@@ -466,7 +466,22 @@ pub(crate) fn assemble_current(mut frames: Vec<Frame>) -> Result<crate::CurrentU
     if state_frame.key != entity_id {
         return Err(Error::Corrupt("state key".into()));
     }
+    if value["state"] != "deleted" && value.get("deletion_change_id").is_some() {
+        return Err(Error::Corrupt("mixed deletion state".into()));
+    }
     let state = match value["state"].as_str() {
+        Some("deleted") => {
+            if !frames.is_empty()
+                || ["current_heads", "redirect_to", "consolidation_change_id"]
+                    .iter()
+                    .any(|field| value.get(*field).is_some())
+            {
+                return Err(Error::Corrupt("mixed deletion state".into()));
+            }
+            crate::UnitState::Deleted {
+                deletion_change_id: value["deletion_change_id"].as_str().unwrap_or("").into(),
+            }
+        }
         Some("live") => {
             if value.get("redirect_to").is_some() || value.get("consolidation_change_id").is_some()
             {
@@ -521,6 +536,7 @@ pub(crate) fn assemble_current(mut frames: Vec<Frame>) -> Result<crate::CurrentU
         state,
     };
     let validation_state = match &unit.state {
+        crate::UnitState::Deleted { .. } => unit.state.clone(),
         crate::UnitState::Live { heads } => crate::UnitState::Live {
             heads: heads
                 .iter()

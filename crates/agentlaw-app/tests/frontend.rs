@@ -2504,7 +2504,7 @@ fn fr_06_5_aggregate_contextual_rules_and_required_reference_survive_response_li
     );
     assert_eq!(reference["status"], "remembered", "{reference}");
     let reference_id = reference["results"][0]["memory_ref"]["memory_id"].clone();
-    let first_body = format!("First rule: {}", "A".repeat(1800));
+    let first_body = format!("First rule: {}", "A".repeat(8500));
     let (_, first) = run(
         &state,
         &["call", "--json", "-"],
@@ -2513,7 +2513,7 @@ fn fr_06_5_aggregate_contextual_rules_and_required_reference_survive_response_li
         ),
     );
     assert_eq!(first["status"], "remembered", "{first}");
-    let second_body = format!("Second rule: {}", "B".repeat(1800));
+    let second_body = format!("Second rule: {}", "B".repeat(8500));
     let (_, second) = run(
         &state,
         &["call", "--json", "-"],
@@ -2584,6 +2584,10 @@ fn fr_06_5_aggregate_contextual_rules_and_required_reference_survive_response_li
     assert!(out.status.success(), "{inline}");
     assert!(inline.get("artifact").is_none(), "{inline}");
     assert_eq!(
+        inline["rule_cleanup"]["always_body_bytes"],
+        first_body.len() + second_body.len()
+    );
+    assert_eq!(
         inline["candidate_counts"]["memories"],
         json!({"matched":3,"shown":3})
     );
@@ -2601,6 +2605,8 @@ fn fr_06_5_aggregate_contextual_rules_and_required_reference_survive_response_li
     let bytes = std::fs::read(response["artifact"]["path"].as_str().unwrap()).unwrap();
     assert_eq!(response["artifact"]["bytes"], bytes.len());
     let packet: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(response["rule_cleanup"], inline["rule_cleanup"]);
+    assert_eq!(packet["rule_cleanup"], inline["rule_cleanup"]);
     let assert_mandatory = |packet: &Value| {
         let memories = packet["memories"].as_array().unwrap();
         assert_eq!(memories.len(), 1);
@@ -5195,4 +5201,243 @@ fn fr_05_4_recall_after_restart_reports_and_preserves_invalid_candidate_config()
         assert!(error.get("candidate_counts").is_none(), "{error}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
+}
+
+#[test]
+fn fr_06_5_at20_r_legacy_rule_keeps_markdown_in_cli_and_result_file() {
+    use agentlaw_storage::{CurrentUnit, Head, Mutation, Store, UnitState};
+
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let source = temp.path().join("store");
+    let f = IdentityFrontend {
+        runtime: RuntimeCleanup(state.clone()),
+        temp,
+        state,
+        source,
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let body = "Check the evidence.\n\n- Read the release notes.\n- Record the exception.";
+    // Populate the initial binding before store connect builds its first projection.
+    let store = Store::open_with_coordination(
+        &f.source,
+        f.state.join("runtime/canonical"),
+        f.state.join("source-coordination"),
+    )
+    .unwrap();
+    let unit = CurrentUnit {
+        entity_id: id.clone(),
+        entity_type: "memory".into(),
+        state: UnitState::Live {
+            heads: vec![Head {
+                metadata: json!({
+                    "change_id":uuid::Uuid::new_v4().to_string(),
+                    "applicability":{"scope":"user"},
+                    "origin":{"machine_id":uuid::Uuid::new_v4().to_string(),"user_id":"personal"},
+                    "recorded_at_ms":0,"is_rule":true,"relations":[],"work_targets":[]
+                }),
+                body: body.into(),
+            }],
+        },
+    };
+    store
+        .publish(
+            &uuid::Uuid::new_v4().to_string(),
+            vec![Mutation {
+                unit,
+                expected_versions: vec![],
+                evidence: "Approved standing rule".into(),
+            }],
+        )
+        .unwrap();
+    drop(store);
+    let legacy = std::fs::read_to_string(f.current_path(&json!({"memory_id":id}))).unwrap();
+    assert!(!legacy.contains("rule_condition"), "{legacy}");
+    let (out, connected) = run(
+        &f.state,
+        &["store", "connect", "--path", f.source.to_str().unwrap()],
+        None,
+    );
+    assert!(out.status.success(), "{connected}");
+    let purpose = json!({"recall_for":"Prepare the release"});
+    let inline = f.success("recall", purpose.clone());
+    let expected = json!({"memory_id":id,"what_to_remember":body});
+    assert_eq!(inline["rules"][0]["items"], json!([expected]));
+    let explicit = f.success("recall", json!({"memory_ids":[id]}));
+    let head = &explicit["memories"][0]["current_heads"][0];
+    assert_eq!(head["rule_condition"], "always");
+    assert_eq!(head["what_to_remember"], body);
+
+    let large = format!("Retain the indexed evidence.\n\n{}", "Z".repeat(17000));
+    let other = f.memory(&large, "user", true);
+    let (out, config) = run(
+        &f.state,
+        &["config", "set", "response_limit_bytes", "4096"],
+        None,
+    );
+    assert!(out.status.success(), "{config}");
+    let envelope = f.success("recall", purpose);
+    let packet = read_rule_recall_file(&envelope);
+    let items = packet["rules"][0]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{packet}");
+    assert!(items.contains(&expected));
+    assert!(items.contains(&json!({"memory_id":other["memory_id"],"what_to_remember":large})));
+    assert_eq!(envelope["rule_cleanup"]["status"], "required");
+    assert_eq!(
+        envelope["rule_cleanup"]["always_body_bytes"],
+        body.len() + large.len()
+    );
+    assert_eq!(envelope["rule_cleanup"], packet["rule_cleanup"]);
+}
+
+fn read_rule_recall_file(envelope: &Value) -> Value {
+    assert_eq!(envelope["code"], "complete_content_in_file", "{envelope}");
+    let bytes = std::fs::read(envelope["artifact"]["path"].as_str().unwrap()).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[test]
+fn fr_06_5_at20_x_cleanup_guide_resolves_in_each_installed_skill_root() {
+    let f = IdentityFrontend::new();
+    let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let skill_path = crate_root.join("../../skills/agentlaw/SKILL.md");
+    let package_file = skill_path.file_name().unwrap().to_str().unwrap();
+    let package = std::fs::read_to_string(&skill_path).unwrap();
+    let front_matter = package.split("---").nth(1).unwrap();
+    let names: Vec<_> = front_matter
+        .lines()
+        .filter_map(|line| line.strip_prefix("name: "))
+        .collect();
+    let [skill_name] = names.as_slice() else {
+        panic!("expected one packaged skill name: {names:?}");
+    };
+    assert!(!skill_name.trim().is_empty());
+    let marker = "<!-- agentlaw:rule-cleanup -->";
+    let mut marks = package
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| *line == marker);
+    let (mark, _) = marks.next().expect("packaged cleanup marker");
+    assert!(marks.next().is_none(), "duplicate cleanup marker");
+    let title = package
+        .lines()
+        .nth(mark + 1)
+        .unwrap()
+        .strip_prefix("## ")
+        .unwrap();
+    assert!(!title.trim().is_empty(), "empty cleanup heading");
+    let roots = ["first profile", "another/profile"].map(|profile| {
+        let root = f.temp.path().join(profile).join("skills").join(skill_name);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::copy(&skill_path, root.join(package_file)).unwrap();
+        root
+    });
+    let body = "R".repeat(16384);
+    let boundary = f.success(
+        "remember_this",
+        json!({"memories":[{
+            "operation":"create","what_to_remember":body,"evidence":"Approved instruction",
+            "applies_to":["user"],"is_rule":true
+        }]}),
+    );
+    assert!(boundary.get("rule_cleanup").is_none(), "{boundary}");
+    let purpose = json!({"recall_for":"Review operational instructions"});
+    assert!(f
+        .success("recall", purpose.clone())
+        .get("rule_cleanup")
+        .is_none());
+    let grown = format!("{body}!");
+    let save = f.success(
+        "remember_this",
+        json!({"memories":[{
+            "operation":"evolve","parent_refs":[boundary["results"][0]["memory_ref"]],
+            "what_to_remember":grown,"evidence":"Approved clarification"
+        }]}),
+    );
+    let recall = f.success("recall", purpose.clone());
+    assert!(recall.get("artifact").is_none(), "{recall}");
+    let (out, config) = run(
+        &f.state,
+        &["config", "set", "response_limit_bytes", "4096"],
+        None,
+    );
+    assert!(out.status.success(), "{config}");
+    let envelope = f.success("recall", purpose);
+    let file = read_rule_recall_file(&envelope);
+    let guide = &save["rule_cleanup"]["guide"];
+    assert_eq!(
+        *guide,
+        json!({"skill":skill_name,"file":package_file,"section":title})
+    );
+    for response in [&recall, &envelope, &file] {
+        assert_eq!(response["rule_cleanup"]["guide"], *guide, "{response}");
+    }
+    let file_name = guide["file"].as_str().unwrap();
+    let section = format!("## {}", guide["section"].as_str().unwrap());
+    for root in roots {
+        let skill = std::fs::read_to_string(root.join(file_name)).unwrap();
+        let front_matter = skill.split("---").nth(1).unwrap();
+        let name = format!("name: {}", guide["skill"].as_str().unwrap());
+        assert_eq!(front_matter.lines().filter(|line| *line == name).count(), 1);
+        assert_eq!(skill.lines().filter(|line| *line == section).count(), 1);
+        assert_eq!(skill.lines().filter(|line| *line == marker).count(), 1);
+        assert_eq!(
+            skill.lines().skip_while(|line| *line != marker).nth(1),
+            Some(section.as_str())
+        );
+    }
+
+    // Run the actual package check against isolated copies of malformed inputs.
+    let checker = f
+        .temp
+        .path()
+        .join(format!("guide-check{}", std::env::consts::EXE_SUFFIX));
+    let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition", "2021"])
+        .arg(crate_root.join("../agentlaw-flows/build.rs"))
+        .arg("-o")
+        .arg(&checker)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let package_root = f.temp.path().join("package-check");
+    let flows = package_root.join("crates/agentlaw-flows");
+    let skill = package_root.join("skills/agentlaw").join(package_file);
+    let output = package_root.join("out");
+    std::fs::create_dir_all(&flows).unwrap();
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&output).unwrap();
+    let check = |markdown: &str| {
+        std::fs::write(&skill, markdown).unwrap();
+        Command::new(&checker)
+            .current_dir(&flows)
+            .env("OUT_DIR", &output)
+            .output()
+            .unwrap()
+    };
+    let valid = check(&package);
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    let heading = format!("## {title}");
+    let accepted = [
+        ("empty heading", package.replacen(&heading, "## ", 1)),
+        (
+            "duplicate marker",
+            format!("{package}\n{marker}\n## Another cleanup heading\n"),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(label, markdown)| check(&markdown).status.success().then_some(label))
+    .collect::<Vec<_>>();
+    assert!(
+        accepted.is_empty(),
+        "accepted malformed package inputs: {accepted:?}"
+    );
 }

@@ -28,6 +28,7 @@ pub(crate) fn source<T>(r: agentlaw_storage::Result<T>) -> Result<T> {
     r.map_err(|e| match e {
         agentlaw_storage::Error::InsufficientResource { .. } => { let mut error = DomainError::new("insufficient_resource", "Canonical work requires more available disk or memory; source and retained pending work were preserved. Free resources and retry."); error.retryable = true; error },
         agentlaw_storage::Error::ResourceUnknown(_) => { let mut error = DomainError::new("resource_status_unknown", "Available resource capacity could not be established; source and retained pending work were preserved. Retry after checking host resource status."); error.retryable = true; error },
+        agentlaw_storage::Error::DeletionBlocked(reason) => DomainError::new("invalid_input", reason),
         agentlaw_storage::Error::ProjectScopeChanged => project_scope_changed(),
         agentlaw_storage::Error::Capacity => DomainError::new("source_payload_requires_spool", "Selected source requires file-backed delivery."),
         agentlaw_storage::Error::Stale(_) => DomainError::new("stale_memory_ref", "Source state changed; inspect current heads and retry review."),
@@ -262,6 +263,17 @@ pub struct StoreIdentity {
     pub memory_candidate_limit: std::num::NonZeroU32,
     pub procedure_candidate_limit: std::num::NonZeroU32,
     pub config_file: Option<PathBuf>,
+}
+impl StoreIdentity {
+    pub(crate) fn request_context(&self, project_id: Option<String>) -> RequestContext {
+        RequestContext {
+            store_binding_id: self.binding_id.clone(),
+            machine_id: self.machine_id.clone(),
+            user_id: self.user_id.clone(),
+            project_id,
+            connection_version: "1".into(),
+        }
+    }
 }
 /// Supplies the storage reader and optional local Git adapter for a read context.
 pub trait ReadContextPorts {
@@ -689,6 +701,12 @@ pub(crate) fn memory_from(unit: &CurrentUnit, head: &Head) -> Result<Memory> {
         applicability: a,
         origin,
         in_working_set: head.metadata["in_working_set"].as_bool(),
+        rule_condition: (head.metadata["is_rule"] == true).then(|| {
+            head.metadata["rule_condition"]
+                .as_str()
+                .unwrap_or("always")
+                .to_owned()
+        }),
         is_rule: head.metadata["is_rule"].as_bool().ok_or_else(|| {
             DomainError::new(
                 "source_corrupt",
@@ -726,6 +744,151 @@ pub(crate) struct Retained {
     #[serde(default)]
     pub(crate) publication_basis: Option<agentlaw_storage::ReadSet>,
 }
+pub(crate) fn current_rule_cleanup(
+    guard: &agentlaw_storage::published::SourceReadGuard<'_>,
+    contexts: &[RequestContext],
+    inventory: Option<RuleInventory>,
+    request: &RequestControl,
+) -> Result<Option<Value>> {
+    let projected = inventory
+        .map(|inventory| inventory.current_bytes(guard, contexts, request))
+        .transpose()?
+        .flatten();
+    let bytes = if let Some(bytes) = projected {
+        bytes
+    } else {
+        let mut bytes = AlwaysBodyBytes::default();
+        source(guard.visit_current(|unit| {
+            bytes
+                .observe_unit(&unit, contexts)
+                .map_err(|err| agentlaw_storage::Error::Corrupt(err.message))
+        }))?;
+        bytes
+    };
+    Ok(bytes.cleanup())
+}
+pub(crate) struct RuleInventory {
+    position: agentlaw_storage::published::SourcePosition,
+    projects: BTreeSet<Option<String>>,
+    ids: BTreeSet<String>,
+}
+impl RuleInventory {
+    pub(crate) fn select(
+        exact: &crate::exact::ExactSnapshot,
+        contexts: &[RequestContext],
+    ) -> Result<Self> {
+        let mut ids = BTreeSet::new();
+        for context in contexts {
+            ids.extend(exact.ids_matching(context, true, false)?);
+        }
+        Ok(Self {
+            position: exact.position().clone(),
+            projects: contexts.iter().map(|c| c.project_id.clone()).collect(),
+            ids,
+        })
+    }
+    pub(crate) fn current_bytes(
+        mut self,
+        guard: &agentlaw_storage::published::SourceReadGuard<'_>,
+        contexts: &[RequestContext],
+        request: &RequestControl,
+    ) -> Result<Option<AlwaysBodyBytes>> {
+        if self.projects != contexts.iter().map(|c| c.project_id.clone()).collect()
+            || self.position.epoch != guard.position().epoch
+        {
+            return Ok(None);
+        }
+        while self.position != *guard.position() {
+            request.check()?;
+            let page = match guard.read_published_paths(&self.position, 1024) {
+                Ok(page) => page,
+                Err(agentlaw_storage::Error::CoverageLost) => return Ok(None),
+                Err(error) => return Err(source_error(error)),
+            };
+            for path in page.canonical_paths {
+                if let Some(("memory", id)) = crate::exact::current_identity(&path)? {
+                    self.ids.insert(id.to_owned());
+                }
+            }
+            self.position = page.covered_through;
+        }
+        let mut bytes = AlwaysBodyBytes::default();
+        for id in self.ids {
+            request.check()?;
+            match guard.read_current_compact(&id, false, agentlaw_storage::codec::MAX_FRAME_BYTES) {
+                Ok(unit) => bytes.observe_unit(&unit, contexts)?,
+                Err(agentlaw_storage::Error::Capacity) => {
+                    bytes.observe_acquired(&source(guard.acquire_current(&id))?, contexts)?
+                }
+                Err(agentlaw_storage::Error::NotFound(_)) => continue,
+                Err(error) => return Err(source_error(error)),
+            }
+        }
+        Ok(Some(bytes))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct AlwaysBodyBytes(u64);
+
+impl AlwaysBodyBytes {
+    pub(crate) fn observe(
+        &mut self,
+        metadata: &Value,
+        bytes: u64,
+        contexts: &[RequestContext],
+    ) -> Result<()> {
+        if metadata["is_rule"] == true
+            && metadata
+                .get("rule_condition")
+                .is_none_or(|condition| condition == "always")
+        {
+            let scope = scope_value(&metadata["applicability"])?;
+            if contexts.iter().any(|ctx| scope_matches(&scope, ctx)) {
+                self.0 += bytes;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn observe_unit(
+        &mut self,
+        unit: &CurrentUnit,
+        contexts: &[RequestContext],
+    ) -> Result<()> {
+        for head in unit.heads() {
+            self.observe(&head.metadata, head.body.len() as u64, contexts)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn observe_acquired(
+        &mut self,
+        current: &agentlaw_storage::acquire::AcquiredCurrent,
+        contexts: &[RequestContext],
+    ) -> Result<()> {
+        for head in current.state["current_heads"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let body = current
+                .bodies
+                .get(head["change_id"].as_str().unwrap_or(""))
+                .ok_or_else(|| DomainError::new("source_corrupt", "Missing acquired rule body."))?;
+            self.observe(head, body.bytes, contexts)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn cleanup(self) -> Option<Value> {
+        const THRESHOLD: u64 = 16 * 1024;
+        (self.0 > THRESHOLD).then(|| {
+            json!({"status":"required","always_body_bytes":self.0,
+            "threshold_bytes":THRESHOLD,"guide":{"skill":include_str!(concat!(env!("OUT_DIR"), "/cleanup-skill")),"file":include_str!(concat!(env!("OUT_DIR"), "/cleanup-file")),
+            "section":include_str!(concat!(env!("OUT_DIR"), "/cleanup-section"))}})
+        })
+    }
+}
+
 pub(crate) fn scope_token(a: &Applicability) -> String {
     match a.scope.as_slice() {
         [ScopeKind::User] => "user".into(),

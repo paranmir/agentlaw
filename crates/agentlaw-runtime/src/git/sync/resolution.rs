@@ -8,7 +8,8 @@ pub(super) struct Input {
     side: String,
     entity_id: String,
     entity_type: String,
-    reference: VersionRef,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference: Option<VersionRef>,
     metadata: Value,
     body: String,
     evidence: String,
@@ -54,6 +55,33 @@ fn targets(unit: &CurrentUnit) -> BTreeSet<String> {
     }
     ids
 }
+impl Input {
+    fn add_parent(
+        &self,
+        target: &str,
+        parents: &mut Vec<VersionRef>,
+        deleted: &mut BTreeMap<String, Vec<String>>,
+    ) -> Result<()> {
+        if let Some(reference) = &self.reference {
+            parents.push(reference.clone());
+        } else {
+            if self.entity_id != target {
+                return Err(DomainError::new(
+                    "invalid_deletion_target",
+                    "Restore the deleted identity named in the packet.",
+                ));
+            }
+            let change = self.metadata["deletion_change_id"]
+                .as_str()
+                .ok_or_else(|| git::io_error("missing deletion input"))?;
+            deleted
+                .entry(target.into())
+                .or_default()
+                .push(change.into());
+        }
+        Ok(())
+    }
+}
 fn retained_input(
     side: &str,
     history: &agentlaw_storage::history_spool::HistorySpool,
@@ -65,20 +93,20 @@ fn retained_input(
         .map_err(storage_error)?
         .into_owned()
         .map_err(storage_error)?;
-    let reference = VersionRef {
-        memory_id: state.metadata["entity_id"]
-            .as_str()
-            .ok_or_else(|| git::io_error("packet historical owner"))?
-            .into(),
-        observed_version: state.metadata["observed_version"]
-            .as_str()
-            .ok_or_else(|| git::io_error("packet historical ref"))?
-            .into(),
-    };
+    let entity_id = state.metadata["entity_id"]
+        .as_str()
+        .ok_or_else(|| git::io_error("packet historical owner"))?
+        .to_owned();
+    let reference = state.metadata["observed_version"]
+        .as_str()
+        .map(|version| VersionRef {
+            memory_id: entity_id.clone(),
+            observed_version: version.into(),
+        });
     let handle = format!("input:{cid}");
     let input = Input {
         side: side.into(),
-        entity_id: reference.memory_id.clone(),
+        entity_id,
         entity_type: state.metadata["entity_type"].as_str().unwrap_or("").into(),
         reference,
         metadata: state.metadata["metadata_after"].clone(),
@@ -216,6 +244,9 @@ pub(super) fn packet(
                     &mut inputs,
                 )?;
             }
+            if let UnitState::Deleted { deletion_change_id } = &unit.state {
+                retained_input(side, history, deletion_change_id, &mut inputs)?;
+            }
             if let UnitState::Redirect {
                 consolidation_change_id,
                 ..
@@ -351,6 +382,61 @@ fn frozen_memory_ids(
     Ok(result)
 }
 
+fn deletion_parents(packet: &Packet, id: &str) -> Result<Option<BTreeSet<String>>> {
+    let Some(sides) = packet
+        .units
+        .get(format!("memory:{id}"))
+        .and_then(Value::as_object)
+    else {
+        return Ok(None);
+    };
+    let mut deleted = false;
+    let mut handles = BTreeSet::new();
+    for value in sides.values() {
+        let unit: CurrentUnit = serde_json::from_value(value.clone())
+            .map_err(|_| git::io_error("frozen memory state"))?;
+        match unit.state {
+            UnitState::Deleted { deletion_change_id } => {
+                deleted = true;
+                handles.insert(format!("input:{deletion_change_id}"));
+            }
+            UnitState::Redirect {
+                consolidation_change_id,
+                ..
+            } => {
+                handles.insert(format!("input:{consolidation_change_id}"));
+            }
+            UnitState::Live { heads } => {
+                for head in heads {
+                    let change = head.metadata["change_id"]
+                        .as_str()
+                        .ok_or_else(|| git::io_error("packet head change"))?;
+                    handles.insert(format!("input:{change}"));
+                }
+            }
+        }
+    }
+    Ok(deleted.then_some(handles))
+}
+
+fn confirm_deletion_parents(
+    packet: &Packet,
+    id: &str,
+    handles: &[String],
+    evidence: &str,
+) -> Result<bool> {
+    let Some(required) = deletion_parents(packet, id)? else {
+        return Ok(false);
+    };
+    if evidence.trim().is_empty()
+        || handles.len() != required.len()
+        || handles.iter().collect::<BTreeSet<_>>() != required.iter().collect()
+    {
+        return Err(DomainError::new("invalid_deletion_resolution","Confirm the disposition and reference handling with evidence and include every frozen current input exactly once."));
+    }
+    Ok(true)
+}
+
 pub(super) fn submit(store: &Store, op: &mut Operation, solution: &SyncSolution) -> Result<()> {
     let packet = op.packet.clone().unwrap();
     let digest = git::hash(&serde_json::to_vec(solution).unwrap());
@@ -366,6 +452,7 @@ pub(super) fn submit(store: &Store, op: &mut Operation, solution: &SyncSolution)
         cached
     } else {
         let mut units = Vec::new();
+        let mut deletion_parents = BTreeMap::new();
         let mut destinations = BTreeMap::new();
         let mut identities = BTreeSet::new();
         let frozen = packet.candidate.open(store)?;
@@ -381,6 +468,18 @@ pub(super) fn submit(store: &Store, op: &mut Operation, solution: &SyncSolution)
                     "Copy metadata_from from this frozen packet.",
                 )
             })?;
+            if input.metadata["state"] == "deleted" {
+                return Err(DomainError::new(
+                    "invalid_metadata_parent",
+                    "Restoring a deletion requires live parent metadata.",
+                ));
+            }
+            confirm_deletion_parents(
+                &packet,
+                &proposed.target,
+                &proposed.derived_from,
+                &proposed.evidence,
+            )?;
             allowed(
                 &op.policy,
                 if input.entity_type == "memory" {
@@ -432,7 +531,7 @@ pub(super) fn submit(store: &Store, op: &mut Operation, solution: &SyncSolution)
                         "Memories and procedures need type-specific reconciliation.",
                     ));
                 }
-                parents.push(parent.reference.clone());
+                parent.add_parent(&id, &mut parents, &mut deletion_parents)?;
             }
             if !proposed.derived_from.contains(&proposed.metadata_from) {
                 return Err(DomainError::new(
@@ -448,6 +547,17 @@ pub(super) fn submit(store: &Store, op: &mut Operation, solution: &SyncSolution)
             metadata["origin"] = json!({"user_id":op.user_id,"machine_id":op.machine_id,"project_id":input.metadata["origin"]["project_id"]});
             if let Some(value) = proposed.is_rule {
                 metadata["is_rule"] = json!(value);
+            }
+            if let Some(condition) = &proposed.rule_condition {
+                if metadata["is_rule"] != true {
+                    return Err(DomainError::new(
+                        "invalid_input",
+                        "Only standing rules have an application condition.",
+                    ));
+                }
+                metadata["rule_condition"] = json!(condition);
+            } else if proposed.is_rule == Some(false) {
+                metadata.as_object_mut().unwrap().remove("rule_condition");
             }
             if let Some(value) = proposed.in_working_set {
                 metadata["in_working_set"] = json!(value);
@@ -551,6 +661,43 @@ pub(super) fn submit(store: &Store, op: &mut Operation, solution: &SyncSolution)
                 unit,
                 parents,
                 evidence: proposed.evidence.clone(),
+            });
+        }
+        for deletion in &solution.deletions {
+            allowed(&op.policy, "memory")?;
+            if !identities.insert(deletion.target.clone())
+                || !confirm_deletion_parents(
+                    &packet,
+                    &deletion.target,
+                    &deletion.derived_from,
+                    &deletion.evidence,
+                )?
+            {
+                return Err(DomainError::new(
+                    "invalid_deletion_target",
+                    "Choose one final state for an existing deletion in the packet.",
+                ));
+            }
+            let mut parents = Vec::new();
+            for handle in &deletion.derived_from {
+                let input = packet.inputs.get(handle).ok_or_else(|| {
+                    DomainError::new(
+                        "unknown_packet_handle",
+                        "Copy the deletion parents from the frozen packet.",
+                    )
+                })?;
+                input.add_parent(&deletion.target, &mut parents, &mut deletion_parents)?;
+            }
+            units.push(agentlaw_storage::sync::ResolutionUnit {
+                unit: CurrentUnit {
+                    entity_id: deletion.target.clone(),
+                    entity_type: "memory".into(),
+                    state: UnitState::Deleted {
+                        deletion_change_id: uuid::Uuid::new_v4().to_string(),
+                    },
+                },
+                parents,
+                evidence: deletion.evidence.clone(),
             });
         }
         for redirect in &solution.redirects {
@@ -657,6 +804,41 @@ pub(super) fn submit(store: &Store, op: &mut Operation, solution: &SyncSolution)
                 "The complete packet's dependent dispositions are required.",
             ));
         }
+        if !solution.deletions.is_empty() {
+            let mut graph: BTreeMap<_, _> = current
+                .values()
+                .map(|unit| (unit.entity_id.as_str(), unit))
+                .collect();
+            graph.extend(
+                units
+                    .iter()
+                    .map(|proposed| (proposed.unit.entity_id.as_str(), &proposed.unit)),
+            );
+            for unit in graph.values() {
+                for relation in unit
+                    .heads()
+                    .iter()
+                    .flat_map(|head| head.metadata["relations"].as_array().into_iter().flatten())
+                    .filter(|r| r["kind"] == "required")
+                {
+                    let mut target = relation["target_memory_id"].as_str();
+                    let mut visited = BTreeSet::new();
+                    while let Some(id) = target {
+                        if !visited.insert(id) {
+                            return Err(DomainError::new(
+                                "invalid_redirect_identity",
+                                "A final redirect contains a cycle.",
+                            ));
+                        }
+                        match graph.get(id).map(|target| &target.state) {
+                            Some(UnitState::Live { .. }) => break,
+                            Some(UnitState::Redirect { redirect_to, .. }) => target = Some(redirect_to),
+                            _ => return Err(DomainError::new("required_memory_missing","Resolve required references to deleted or missing memories in the same solution.")),
+                        }
+                    }
+                }
+            }
+        }
         let root = op.owned.join(format!("solution-{}", uuid::Uuid::new_v4()));
         let local = root.with_extension("control");
         frozen
@@ -668,6 +850,7 @@ pub(super) fn submit(store: &Store, op: &mut Operation, solution: &SyncSolution)
             resolution_id: uuid::Uuid::new_v4().to_string(),
             target: View { root, local },
             prepared,
+            deletion_parents,
         };
         // Allocated identities/change IDs become durable before C6 effects.
         git::save_local_json(&record, &submission)?;
@@ -675,7 +858,11 @@ pub(super) fn submit(store: &Store, op: &mut Operation, solution: &SyncSolution)
     };
     let candidate = submission.target.open(store)?;
     candidate
-        .apply_import_resolution(&submission.resolution_id, &submission.prepared)
+        .apply_import_resolution_with_deletion_parents(
+            &submission.resolution_id,
+            &submission.prepared,
+            &submission.deletion_parents,
+        )
         .map_err(storage_error)?;
     candidate.audit_source().map_err(storage_error)?;
     packet
@@ -689,7 +876,9 @@ pub(super) fn submit(store: &Store, op: &mut Operation, solution: &SyncSolution)
         .validate_reconciled_source(&candidate)
         .map_err(storage_error)?;
     for unit in &submission.prepared.units {
-        if unit.unit.entity_type == "memory" {
+        if unit.unit.entity_type == "memory"
+            && !matches!(unit.unit.state, UnitState::Deleted { .. })
+        {
             let (_, _, missing) = candidate
                 .read_closure(&[unit.unit.entity_id.clone()])
                 .map_err(storage_error)?;

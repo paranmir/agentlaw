@@ -14,6 +14,11 @@ pub(crate) struct StreamedSelection {
     versions: BTreeMap<String, String>,
 }
 impl StreamedSelection {
+    pub(super) fn body_bytes(&self, body: &str) -> u64 {
+        self.bodies
+            .get(body)
+            .map_or(body.len() as u64, |slice| slice.bytes)
+    }
     pub(super) fn register_version(&mut self, original: String, actual: String) {
         self.versions.insert(original, actual);
     }
@@ -135,6 +140,9 @@ impl StreamedSelection {
         if let Some(status) = value.get("status") {
             envelope["operation_status"] = status.clone();
         }
+        if let Some(cleanup) = value.get("rule_cleanup") {
+            envelope["rule_cleanup"] = cleanup.clone();
+        }
         if let Some(instruction) = value.get("turn_instruction") {
             envelope["turn_instruction"] = instruction.clone();
         }
@@ -162,6 +170,9 @@ impl StreamedSelection {
         self.emit(&mut out, value, control, true)?;
         let artifact = out.finish().map_err(RecallFailure::DeliveryFailed)?;
         let mut envelope = json!({"code":"complete_content_in_file", "content_read":false, "artifact":artifact, "next_action":"The complete result has NOT been read. Read the result file on the Runtime host before relying on its contents. If it is inaccessible, request file transfer. The file is retained for at least seven days."});
+        if let Some(cleanup) = value.get("rule_cleanup") {
+            envelope["rule_cleanup"] = cleanup.clone();
+        }
         if let Some(instruction) = value.get("turn_instruction") {
             envelope["turn_instruction"] = instruction.clone();
         }

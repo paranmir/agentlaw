@@ -186,6 +186,8 @@ pub enum Error {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("cannot delete memory: {0}")]
+    DeletionBlocked(&'static str),
     #[error("publication invariant failed: {0}")]
     PublicationInvariant(&'static str),
     #[error("cannot confirm the publication decision: {0}")]
@@ -281,6 +283,9 @@ pub struct CurrentUnit {
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum UnitState {
+    Deleted {
+        deletion_change_id: String,
+    },
     Live {
         heads: Vec<Head>,
     },
@@ -352,6 +357,12 @@ impl CurrentUnit {
         }
         let mut ids = BTreeSet::new();
         match &self.state {
+            UnitState::Deleted { deletion_change_id } => {
+                if self.entity_type != "memory" {
+                    return Err(Error::Corrupt("only memories can be deleted".into()));
+                }
+                validate_id(deletion_change_id)?;
+            }
             UnitState::Live { heads } => {
                 domain::NonEmptyHeads::new(heads.clone())?;
                 if heads.is_empty() {
@@ -404,6 +415,10 @@ impl CurrentUnit {
         let mut state = json!({"entity_type":self.entity_type,id_key:self.entity_id});
         let mut frames = Vec::new();
         match &self.state {
+            UnitState::Deleted { deletion_change_id } => {
+                state["state"] = json!("deleted");
+                state["deletion_change_id"] = json!(deletion_change_id);
+            }
             UnitState::Live { heads } => {
                 state["state"] = json!("live");
                 state["current_heads"] =
@@ -1099,6 +1114,112 @@ pub struct HistoricalState {
     pub evidence: String,
     pub delta: Value,
 }
+fn change_frames(
+    entity: &str,
+    id: &str,
+    metadata: &Value,
+    evidence: &str,
+    delta: Option<Vec<u8>>,
+) -> Result<Vec<codec::Frame>> {
+    let mut components = vec![
+        (
+            "metadata",
+            "change_metadata_chunk",
+            serde_json::to_vec(metadata)?,
+        ),
+        ("evidence", "evidence_chunk", evidence.as_bytes().to_vec()),
+    ];
+    if let Some(bytes) = delta {
+        components.insert(1, ("delta", "delta_chunk", bytes));
+    }
+    let mut desc = json!({"change_id":id,"entity_id":entity});
+    let mut frames = Vec::new();
+    for (name, ty, bytes) in components {
+        let chunks = chunks(&bytes)?;
+        desc[name] = component(&bytes, chunks.len())?;
+        for (i, payload) in chunks.into_iter().enumerate() {
+            frames.push(codec::Frame {
+                kind: ty.into(),
+                key: format!("{id}.{i}"),
+                payload,
+            });
+        }
+    }
+    frames.insert(
+        0,
+        codec::Frame {
+            kind: "change_descriptor".into(),
+            key: id.into(),
+            payload: serde_json::to_vec(&desc)?,
+        },
+    );
+    Ok(frames)
+}
+fn deletion_digest(entity: &str, change: &str) -> Result<String> {
+    validate_id(entity)?;
+    validate_id(change)?;
+    let memory = uuid::Uuid::parse_str(entity).unwrap();
+    let change = uuid::Uuid::parse_str(change).unwrap();
+    let mut hash = Sha256::new();
+    for bytes in [
+        b"agentlaw-memory-deleted-v1".as_slice(),
+        memory.as_bytes(),
+        change.as_bytes(),
+    ] {
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+fn deleted_state(entity: &str, id: &str) -> Value {
+    json!({"entity_type":"memory","memory_id":entity,"state":"deleted","deletion_change_id":id})
+}
+fn validate_deletion(entity: &str, id: &str, m: &Value) -> Result<()> {
+    if m["operation_kind"] != "delete_memory"
+        || m["entity_type"] != "memory"
+        || m["entity_id"] != entity
+        || m["change_id"] != id
+        || m["metadata_after"] != deleted_state(entity, id)
+        || m["result_state_digest"] != deletion_digest(entity, id)?
+        || m["parent_change_ids"].as_array().is_none_or(Vec::is_empty)
+        || [
+            "delta",
+            "delta_base_id",
+            "result_body_sha256",
+            "result_body_bytes",
+            "observed_version",
+        ]
+        .iter()
+        .any(|key| m.get(key).is_some())
+    {
+        return Err(Error::Corrupt("invalid deletion history".into()));
+    }
+    Ok(())
+}
+fn parent_owners(old: &[&CurrentUnit]) -> Result<Vec<Value>> {
+    let mut owners = Vec::new();
+    for unit in old {
+        if let UnitState::Deleted { deletion_change_id } = &unit.state {
+            owners.push(json!({"entity_id":unit.entity_id,"change_id":deletion_change_id}));
+        }
+        for head in unit.heads() {
+            owners.push(json!({"entity_id":unit.entity_id,"change_id":change_id(head)?}));
+        }
+    }
+    Ok(owners)
+}
+fn deletion_frames(
+    entity: &str,
+    id: &str,
+    old: &[&CurrentUnit],
+    evidence: &str,
+    writer: &str,
+) -> Result<Vec<codec::Frame>> {
+    let owners = parent_owners(old)?;
+    let metadata = json!({"operation_kind":"delete_memory","entity_type":"memory","entity_id":entity,"change_id":id,"parent_change_ids":owners.iter().map(|owner| &owner["change_id"]).collect::<Vec<_>>(),"parent_owners":owners,"metadata_after":deleted_state(entity,id),"result_state_digest":deletion_digest(entity,id)?,"recorded_at_ms":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_|Error::Corrupt("system clock".into()))?.as_millis() as i64,"origin":{"writer_id":writer}});
+    validate_deletion(entity, id, &metadata)?;
+    change_frames(entity, id, &metadata, evidence, None)
+}
 fn history_frames(
     unit: &CurrentUnit,
     head: &Head,
@@ -1124,42 +1245,32 @@ fn history_frames(
         .first()
         .map(|c| c.0.clone())
         .unwrap_or(serde_json::to_vec(&splice("", &head.body))?);
-    let mut metadata = json!({"entity_id":unit.entity_id,"entity_type":unit.entity_type,"change_id":id,"operation_kind":if old.len()>1{"consolidate"}else if old.is_empty(){"create"}else{"evolve"},"parent_change_ids":parents.iter().map(|(_,h)|change_id(h)).collect::<Result<Vec<_>>>()?,"parent_owners":parents.iter().map(|(u,p)|json!({"change_id":change_id(p).unwrap(),"entity_id":u.entity_id})).collect::<Vec<_>>(),"metadata_after":head.metadata,"result_body_bytes":head.body.len().to_string(),"result_body_sha256":codec::digest(head.body.as_bytes()),"observed_version":version(unit,head)?});
-    if parents.len() > 1 {
-        metadata["delta_base_id"] = json!(candidates[0].1);
+    let owners = parent_owners(old)?;
+    let sources: BTreeSet<_> = old.iter().map(|unit| &unit.entity_id).collect();
+    let operation = if sources.len() > 1 {
+        "consolidate"
+    } else if sources.is_empty() {
+        "create"
+    } else {
+        "evolve"
+    };
+    let mut metadata = json!({
+        "entity_id":unit.entity_id, "entity_type":unit.entity_type, "change_id":id,
+        "operation_kind":operation, "parent_owners":owners,
+        "parent_change_ids":owners.iter().map(|owner| &owner["change_id"]).collect::<Vec<_>>(),
+        "metadata_after":head.metadata, "result_body_bytes":head.body.len().to_string(),
+        "result_body_sha256":codec::digest(head.body.as_bytes()), "observed_version":version(unit,head)?
+    });
+    if owners.len() > 1 {
+        let base = candidates
+            .first()
+            .ok_or_else(|| Error::Corrupt("live result requires a live delta base".into()))?;
+        metadata["delta_base_id"] = json!(base.1);
     }
-    if old.len() > 1 {
-        let mut ids = old.iter().map(|u| u.entity_id.clone()).collect::<Vec<_>>();
-        ids.sort();
-        metadata["source_identity_ids"] = json!(ids);
+    if sources.len() > 1 {
+        metadata["source_identity_ids"] = json!(sources);
     }
-    let mb = serde_json::to_vec(&metadata)?;
-    let components = [
-        ("metadata", "change_metadata_chunk", mb),
-        ("delta", "delta_chunk", delta),
-        ("evidence", "evidence_chunk", evidence.as_bytes().to_vec()),
-    ];
-    let mut desc = json!({"change_id":id,"entity_id":unit.entity_id});
-    let mut frames = Vec::new();
-    for (name, ty, bytes) in components {
-        let chunks = chunks(&bytes)?;
-        desc[name] = component(&bytes, chunks.len())?;
-        for (i, payload) in chunks.into_iter().enumerate() {
-            frames.push(codec::Frame {
-                kind: ty.into(),
-                key: format!("{id}.{i}"),
-                payload,
-            });
-        }
-    }
-    frames.insert(
-        0,
-        codec::Frame {
-            kind: "change_descriptor".into(),
-            key: id.into(),
-            payload: serde_json::to_vec(&desc)?,
-        },
-    );
+    let mut frames = change_frames(&unit.entity_id, id, &metadata, evidence, Some(delta))?;
     let cb = head.body.as_bytes();
     let cm = serde_json::to_vec(&head.metadata)?;
     let bc = chunks(cb)?;

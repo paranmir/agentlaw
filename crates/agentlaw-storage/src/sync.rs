@@ -245,10 +245,31 @@ impl Store {
         operation_id: &str,
         resolution: &Resolution,
     ) -> Result<PublishReceipt> {
-        self.bind_sync_request(
+        self.apply_import_resolution_with_deletion_parents(
             operation_id,
-            &serde_json::to_vec(&("resolution", resolution))?,
-        )?;
+            resolution,
+            &BTreeMap::new(),
+        )
+    }
+    /// A deleted parent has an immutable change ID and no live version reference.
+    pub fn apply_import_resolution_with_deletion_parents(
+        &self,
+        operation_id: &str,
+        resolution: &Resolution,
+        deletions: &BTreeMap<String, Vec<String>>,
+    ) -> Result<PublishReceipt> {
+        if deletions
+            .keys()
+            .any(|id| !resolution.units.iter().any(|u| &u.unit.entity_id == id))
+        {
+            return Err(Error::Corrupt("unknown deletion parent target".into()));
+        }
+        let request = if deletions.is_empty() {
+            serde_json::to_vec(&("resolution", resolution))?
+        } else {
+            serde_json::to_vec(&("resolution", resolution, deletions))?
+        };
+        self.bind_sync_request(operation_id, &request)?;
         if let Some(receipt) = self.sync_receipt(operation_id)? {
             return Ok(receipt);
         }
@@ -264,6 +285,26 @@ impl Store {
             }
             let mut parents: BTreeMap<String, CurrentUnit> = BTreeMap::new();
             let mut seen = BTreeSet::new();
+            let mut deleted_parents = Vec::new();
+            for id in deletions
+                .get(&proposed.unit.entity_id)
+                .into_iter()
+                .flatten()
+            {
+                let change = history.exact_change(id)?;
+                validate_deletion(&proposed.unit.entity_id, id, &change.metadata)?;
+                if change.metadata["operation_kind"] != "delete_memory" || !seen.insert(id.clone())
+                {
+                    return Err(Error::Corrupt("invalid deletion parent".into()));
+                }
+                deleted_parents.push(CurrentUnit {
+                    entity_id: proposed.unit.entity_id.clone(),
+                    entity_type: "memory".into(),
+                    state: UnitState::Deleted {
+                        deletion_change_id: id.clone(),
+                    },
+                });
+            }
             for reference in &proposed.parents {
                 let encoded = reference
                     .observed_version
@@ -304,6 +345,21 @@ impl Store {
                     });
                 }
             }
+            if let UnitState::Deleted { deletion_change_id } = &proposed.unit.state {
+                if !seen_changes.insert(deletion_change_id.clone()) {
+                    return Err(Error::Corrupt("duplicate deletion change".into()));
+                }
+                new_frames.extend(deletion_frames(
+                    &proposed.unit.entity_id,
+                    deletion_change_id,
+                    &parents
+                        .values()
+                        .chain(deleted_parents.iter())
+                        .collect::<Vec<_>>(),
+                    &proposed.evidence,
+                    &self.writer_id()?,
+                )?);
+            }
             for head in proposed.unit.heads() {
                 // Historical consolidation heads belong to their live targets;
                 // retain every final alias identity as a consolidation source too.
@@ -314,6 +370,9 @@ impl Store {
                     {
                         let source = self.read_current(&alias.unit.entity_id)?;
                         let source = match &source.state {
+                            UnitState::Deleted { .. } => {
+                                return Err(Error::Corrupt("deleted alias source".into()))
+                            }
                             UnitState::Live { .. } => source,
                             UnitState::Redirect {
                                 consolidation_change_id,
@@ -364,7 +423,10 @@ impl Store {
                 new_frames.extend(history_frames(
                     &proposed.unit,
                     head,
-                    &parents.values().collect::<Vec<_>>(),
+                    &parents
+                        .values()
+                        .chain(deleted_parents.iter())
+                        .collect::<Vec<_>>(),
                     &proposed.evidence,
                 )?);
             }

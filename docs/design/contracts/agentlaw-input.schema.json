@@ -36,6 +36,7 @@
     }
   ],
   "$defs": {
+    "ruleCondition": {"type": "string", "pattern": "[^\\u0009-\\u000D\\u0020\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF]", "not": {"pattern": "[\\r\\n]"}},
     "entityIdentityInput": {
       "type": "string",
       "pattern": "^(?:[0-9A-Fa-f]{8,32}|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$"
@@ -103,6 +104,9 @@
                   },
                   "evidence": {
                     "type": "string"
+                  },
+                  "rule_condition": {
+                    "$ref": "#/$defs/ruleCondition"
                   },
                   "is_rule": {
                     "type": "boolean"
@@ -180,6 +184,32 @@
                   "metadata_from",
                   "derived_from",
                   "body",
+                  "evidence"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "deletions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "target": {
+                    "type": "string"
+                  },
+                  "derived_from": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "evidence": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "target",
+                  "derived_from",
                   "evidence"
                 ],
                 "additionalProperties": false
@@ -496,9 +526,10 @@
           "enum": [
             "create",
             "evolve",
-            "consolidate"
+            "consolidate",
+            "delete_memory"
           ],
-          "description": "Choose explicitly. Evolve uses every current head of one identity; consolidate uses every current head of at least two identities."
+          "description": "Choose explicitly. Evolve uses every current head of one identity; consolidate uses every current head of at least two identities. delete_memory uses every current head of one identity and preserves history."
         },
         "what_to_remember": {
           "type": "string",
@@ -548,6 +579,9 @@
           "type": "boolean",
           "description": "Omit for non-Task memory. For a Task, true means future work must resume it; false means it has completed, been cancelled, or been superseded. Use Objective / Current position / Resume point / References headings exactly once in that order."
         },
+        "rule_condition": {
+          "$ref": "#/$defs/ruleCondition"
+        },
         "is_rule": {
           "type": "boolean",
           "description": "True only for explicitly established standing instructions in this scope. Facts, status, rationale or progress alone do not qualify. Keep one-off exceptions in the Task. State the action, conditions and standing exceptions briefly. Put reasons and support in the evidence field. Merge compatible same-scope rules without loss. Ask the user about conflicts."
@@ -592,6 +626,69 @@
       ],
       "additionalProperties": false,
       "allOf": [
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "delete_memory"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "parent_refs"
+            ],
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "applies_to"
+                  ]
+                },
+                {
+                  "required": [
+                    "consolidation_refs"
+                  ]
+                },
+                {
+                  "required": [
+                    "in_working_set"
+                  ]
+                },
+                {
+                  "required": [
+                    "is_rule"
+                  ]
+                },
+                {
+                  "required": [
+                    "related_memory_ids"
+                  ]
+                },
+                {
+                  "required": [
+                    "required_memory_ids"
+                  ]
+                },
+                {
+                  "required": [
+                    "rule_condition"
+                  ]
+                },
+                {
+                  "required": [
+                    "what_to_remember"
+                  ]
+                },
+                {
+                  "required": [
+                    "work_targets"
+                  ]
+                }
+              ]
+            }
+          }
+        },
         {
           "if": {
             "properties": {
@@ -691,7 +788,7 @@
         "recall_for": {
           "type": "string",
           "minLength": 1,
-          "description": "Describe the current task or question. For follow-up recall, include the new observation and what now needs checking. Reuse available results when the question and conditions are unchanged. Omit for ID-only lookup."
+          "description": "Describe the current task or question. For follow-up recall, include the new observation and what now needs checking. Reuse available results when the question and conditions are unchanged. ID-only lookup skips automatic rules and search. Use it for follow-up reads only while the required rule context is readable in full. After compaction, resumption or handoff, use recall_for first; a summary or version alone is insufficient. Every recall_for returns always rules as full Markdown and the complete scoped one-line conditions. Fetch applicable or uncertain rules together."
         },
         "search_terms": {
           "type": "array",

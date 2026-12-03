@@ -274,6 +274,7 @@ fn write_change(
     };
     let millis = metadata["metadata_after"]["recorded_at_ms"]
         .as_i64()
+        .or_else(|| metadata["recorded_at_ms"].as_i64())
         .ok_or("invalid timestamp")?;
     let recorded_at =
         time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)?
@@ -324,7 +325,7 @@ fn write_change(
             .write_all(crate::history::full_diff(&before, &after).as_bytes())?;
     }
     write!(out, "\"")?;
-    if parents.len() > 1 {
+    if parents.len() > 1 && base.is_some() {
         write!(out, ",\"delta_base_id\":")?;
         serde_json::to_writer(&mut *out, &base)?;
     }

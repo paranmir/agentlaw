@@ -156,7 +156,11 @@ impl SpoolChange {
     pub fn into_owned(self) -> Result<HistoricalState> {
         Ok(HistoricalState {
             metadata: self.metadata,
-            delta: codec::parse_json(&self.delta.read_owned()?)?,
+            delta: if self.delta.chunks == 0 {
+                Value::Null
+            } else {
+                codec::parse_json(&self.delta.read_owned()?)?
+            },
             evidence: String::from_utf8(self.evidence.read_owned()?)
                 .map_err(|_| Error::Corrupt("evidence UTF8".into()))?,
             body: String::from_utf8(self.body.read_owned()?)
@@ -523,42 +527,54 @@ impl HistorySpool {
             if metadata["change_id"] != id || d["entity_id"] != entity {
                 return Err(Error::Corrupt("history identity mismatch".into()));
             }
-            self.component(&id, "delta_chunk", &d["delta"])?;
             self.component(&id, "evidence_chunk", &d["evidence"])?;
-            let cpbytes: Vec<u8> = self
-                .conn
-                .query_row(
-                    "SELECT payload FROM frames WHERE kind='checkpoint_descriptor' AND key=?1",
-                    [&id],
-                    |r| r.get(0),
-                )
-                .map_err(|_| Error::Corrupt("checkpoint missing".into()))?;
-            let cp = codec::parse_json(&cpbytes)?;
-            let body = self.component(&id, "checkpoint_body_chunk", &cp["body"])?;
-            let cm = self.component(&id, "checkpoint_metadata_chunk", &cp["metadata"])?;
-            let head_metadata = codec::parse_json(&cm.read_owned()?)?;
-            if head_metadata != metadata["metadata_after"]
-                || metadata["result_body_sha256"] != body.sha256
-                || metadata["result_body_bytes"] != body.bytes.to_string()
-            {
-                return Err(Error::Corrupt("checkpoint/result mismatch".into()));
-            }
-            let head = Head {
-                metadata: head_metadata,
-                body: String::new(),
+            let deleted = metadata["operation_kind"] == "delete_memory";
+            let cp = if deleted {
+                validate_deletion(entity, &id, &metadata)?;
+                let extra:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM frames WHERE change_id=?1 AND kind NOT IN ('change_descriptor','change_metadata_chunk','evidence_chunk'))",[&id],|r|r.get(0))?;
+                if extra || d.get("delta").is_some() {
+                    return Err(Error::Corrupt("unexpected deletion body".into()));
+                }
+                Value::Null
+            } else {
+                self.component(&id, "delta_chunk", &d["delta"])?;
+
+                let cpbytes: Vec<u8> = self
+                    .conn
+                    .query_row(
+                        "SELECT payload FROM frames WHERE kind='checkpoint_descriptor' AND key=?1",
+                        [&id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|_| Error::Corrupt("checkpoint missing".into()))?;
+                let cp = codec::parse_json(&cpbytes)?;
+                let body = self.component(&id, "checkpoint_body_chunk", &cp["body"])?;
+                let cm = self.component(&id, "checkpoint_metadata_chunk", &cp["metadata"])?;
+                let head_metadata = codec::parse_json(&cm.read_owned()?)?;
+                if head_metadata != metadata["metadata_after"]
+                    || metadata["result_body_sha256"] != body.sha256
+                    || metadata["result_body_bytes"] != body.bytes.to_string()
+                {
+                    return Err(Error::Corrupt("checkpoint/result mismatch".into()));
+                }
+                let head = Head {
+                    metadata: head_metadata,
+                    body: String::new(),
+                };
+                let unit = CurrentUnit {
+                    entity_id: entity.into(),
+                    entity_type: metadata["entity_type"].as_str().unwrap_or("").into(),
+                    state: UnitState::Live {
+                        heads: vec![head.clone()],
+                    },
+                };
+                unit.validate()?;
+                let version = version_stream(&unit, &head, body.bytes, &mut body.open()?)?;
+                if metadata["observed_version"] != version || cp["observed_version"] != version {
+                    return Err(Error::Corrupt("history state digest".into()));
+                }
+                cp
             };
-            let unit = CurrentUnit {
-                entity_id: entity.into(),
-                entity_type: metadata["entity_type"].as_str().unwrap_or("").into(),
-                state: UnitState::Live {
-                    heads: vec![head.clone()],
-                },
-            };
-            unit.validate()?;
-            let version = version_stream(&unit, &head, body.bytes, &mut body.open()?)?;
-            if metadata["observed_version"] != version || cp["observed_version"] != version {
-                return Err(Error::Corrupt("history state digest".into()));
-            }
             self.conn.execute(
                 "INSERT INTO changes VALUES(?1,?2,?3,?4,?5)",
                 params![
@@ -601,7 +617,7 @@ impl HistorySpool {
                     .execute("INSERT INTO edges VALUES(?1,?2,?3)", params![id, p, owner])
                     .map_err(|_| Error::Corrupt("duplicate parent".into()))?;
             }
-            if parents.len() > 1 {
+            if !deleted && parents.len() > 1 {
                 let base = metadata["delta_base_id"]
                     .as_str()
                     .ok_or_else(|| Error::Corrupt("merge delta base missing".into()))?;
@@ -661,11 +677,30 @@ impl HistorySpool {
         )?;
         let d = codec::parse_json(d.as_bytes())?;
         let c = codec::parse_json(c.as_bytes())?;
+        let metadata = codec::parse_json(m.as_bytes())?;
+        let evidence = self.component_mode(id, "evidence_chunk", &d["evidence"], false)?;
+        let (body, delta) = if metadata["operation_kind"] == "delete_memory" {
+            let absent = Component {
+                _lease: Some(self.lease.clone()),
+                spool: self.path.clone(),
+                change_id: id.into(),
+                kind: String::new(),
+                bytes: 0,
+                sha256: codec::digest(&[]),
+                chunks: 0,
+            };
+            (absent.clone(), absent)
+        } else {
+            (
+                self.component_mode(id, "checkpoint_body_chunk", &c["body"], false)?,
+                self.component_mode(id, "delta_chunk", &d["delta"], false)?,
+            )
+        };
         Ok(SpoolChange {
-            metadata: codec::parse_json(m.as_bytes())?,
-            delta: self.component_mode(id, "delta_chunk", &d["delta"], false)?,
-            evidence: self.component_mode(id, "evidence_chunk", &d["evidence"], false)?,
-            body: self.component_mode(id, "checkpoint_body_chunk", &c["body"], false)?,
+            metadata,
+            body,
+            delta,
+            evidence,
         })
     }
     fn change(&self, id: &str) -> Result<SpoolChange> {
@@ -677,6 +712,9 @@ impl HistorySpool {
         let metadata = codec::parse_json(m.as_bytes())?;
         let d = codec::parse_json(d.as_bytes())?;
         let cp = codec::parse_json(c.as_bytes())?;
+        if metadata["operation_kind"] == "delete_memory" {
+            return self.describe_change(id);
+        }
         let change = SpoolChange {
             metadata,
             delta: self.component(id, "delta_chunk", &d["delta"])?,
@@ -813,6 +851,27 @@ impl HistorySpool {
                         self.conn.execute(
                             "INSERT INTO current_head_ids VALUES(?1,?2)",
                             params![id, head["change_id"].as_str()],
+                        )?;
+                    }
+                    if acquired.state["state"] == "deleted" {
+                        let deletion = self.exact_change(
+                            acquired.state["deletion_change_id"]
+                                .as_str()
+                                .ok_or_else(|| {
+                                    Error::Corrupt("missing deletion identity".into())
+                                })?,
+                        )?;
+                        if deletion.metadata["entity_id"] != id
+                            || deletion.metadata["operation_kind"] != "delete_memory"
+                            || deletion.metadata["metadata_after"] != acquired.state
+                        {
+                            return Err(Error::Corrupt(
+                                "deleted current/history disagreement".into(),
+                            ));
+                        }
+                        self.conn.execute(
+                            "INSERT INTO current_head_ids VALUES(?1,?2)",
+                            params![id, acquired.state["deletion_change_id"].as_str()],
                         )?;
                     }
                     if acquired.state["state"] == "redirect" {
