@@ -1,4 +1,27 @@
-# Agentlaw 0.5.1
+# Agentlaw 0.6.0
+
+- Memory and learned-procedure IDs now accept unique prefixes across reads,
+  writes, and history requests. Error responses name the failing field or
+  resource and include concrete recovery guidance.
+- Project folder paths are normalized across spellings, and linked Git
+  worktrees inherit the main worktree's project association automatically.
+- Adds CLI project management commands: `project list`, `project update`,
+  `project archive --confirm`, and `project merge --confirm`.
+- Recall responses now follow a target size budget and deterministic ordering
+  (required data, memories, then learned procedures), down-rank completed Tasks,
+  report omitted related memories, and apply positive per-kind candidate display
+  limits from installation settings and request overrides.
+- Standing rules now record `rule_condition` as either `always` or a one-line
+  applicability condition. Contextual recall selects matching rules and renders
+  conditional rules as a one-line list, while tracking the total size of
+  always-applied rules and signaling a rule-cleanup state when it exceeds the
+  threshold. Logical memory deletion is supported, and ID-only reads document
+  that they skip rule delivery and search.
+- Release packaging decodes helper output and TOML as UTF-8 on Windows, and
+  publication reads newly created release drafts by ID.
+- See [usage](usage.md).
+
+## Previous release: 0.5.1
 
 - A sole active Task now arrives in `active_task_handoff` with the Objective,
   Current position and Resume point of every current head, reserved ahead of
